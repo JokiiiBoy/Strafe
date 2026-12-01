@@ -12,7 +12,7 @@ default = ["audio"]
 audio = ["rust_engine/audio"]
 
 [dependencies]
-rust_engine = { git = "https://github.com/JokiiiBoy/Rust-Engine", branch = "ccr-60d398ee-6ym9lb", default-features = false }
+rust_engine = { git = "https://github.com/JokiiiBoy/Rust-Engine", branch = "main", default-features = false }
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 log = "0.4"

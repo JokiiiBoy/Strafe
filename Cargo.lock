@@ -1873,7 +1873,7 @@ dependencies = [
 [[package]]
 name = "rust_engine"
 version = "0.1.0"
-source = "git+https://github.com/JokiiiBoy/Rust-Engine?branch=ccr-60d398ee-6ym9lb#89cb2d9cfa6d6ebc5e044db0a7d134266d8e6d39"
+source = "git+https://github.com/JokiiiBoy/Rust-Engine?branch=main#32654f3b527d9c657a80c93344ed5a8eb140695d"
 dependencies = [
  "anyhow",
  "bincode",
