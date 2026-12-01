@@ -1,0 +1,321 @@
+//! Heads-up display.
+
+use super::visuals::player_color;
+use crate::shared::protocol::{tricks, NetPlayer};
+use crate::shared::weapons::WeaponKind;
+use rust_engine::ui::{Color, Ui};
+
+pub struct KillFeedEntry {
+    pub killer: String,
+    pub killer_id: u8,
+    pub victim: String,
+    pub victim_id: u8,
+    pub weapon: WeaponKind,
+    pub tricks: u16,
+    pub info: Option<String>,
+    pub age: f32,
+}
+
+#[derive(Default)]
+pub struct HudState {
+    pub feed: Vec<KillFeedEntry>,
+    pub hitmarker: f32,
+    pub hitmarker_head: bool,
+    pub damage_flash: f32,
+    pub popup: Option<(String, String, f32)>,
+    pub banner: Option<(String, f32)>,
+    pub killed_by: Option<(String, WeaponKind)>,
+    pub speed_color: f32,
+}
+
+impl HudState {
+    pub fn update(&mut self, dt: f32) {
+        for e in &mut self.feed {
+            e.age += dt;
+        }
+        self.feed.retain(|e| e.age < 6.0);
+        if self.feed.len() > 6 {
+            self.feed.remove(0);
+        }
+        self.hitmarker = (self.hitmarker - dt).max(0.0);
+        self.damage_flash = (self.damage_flash - dt * 1.5).max(0.0);
+        if let Some(p) = &mut self.popup {
+            p.2 -= dt;
+            if p.2 <= 0.0 {
+                self.popup = None;
+            }
+        }
+        if let Some(b) = &mut self.banner {
+            b.1 -= dt;
+            if b.1 <= 0.0 {
+                self.banner = None;
+            }
+        }
+    }
+}
+
+/// Everything the HUD needs to know this frame.
+pub struct HudView<'a> {
+    pub my_id: u8,
+    pub alive: bool,
+    pub health: i32,
+    pub weapon: WeaponKind,
+    pub mag: u16,
+    pub reserve: u16,
+    pub reloading: bool,
+    pub zoom: u8,
+    pub spread_px: f32,
+    pub speed_ups: f32,
+    pub respawn_in: f32,
+    pub players: &'a [NetPlayer],
+    pub show_scores: bool,
+    pub fps: f32,
+    pub ping: f32,
+    pub time_left: f32,
+    pub menu: Option<MenuView>,
+    pub status: Option<String>,
+}
+
+pub struct MenuView {
+    pub sensitivity: f32,
+    pub volume: f32,
+    pub fov: f32,
+}
+
+const CROSSHAIR: Color = [0.3, 1.0, 0.4, 0.9];
+
+fn with_alpha(c: [f32; 3], a: f32) -> Color {
+    [c[0], c[1], c[2], a]
+}
+
+/// Diagonal line made of small squares (for the hitmarker).
+#[allow(clippy::too_many_arguments)]
+fn diag(ui: &mut Ui, x: f32, y: f32, dx: f32, dy: f32, len: f32, t: f32, color: Color) {
+    let steps = (len / (t * 0.6)).max(1.0) as i32;
+    for i in 0..steps {
+        let f = i as f32 / steps as f32 * len;
+        ui.rect(x + dx * f - t * 0.5, y + dy * f - t * 0.5, t, t, color);
+    }
+}
+
+pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
+    let size = ui.size();
+    let (w, h) = (size.x, size.y);
+    let s = (h / 720.0).max(0.6);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+
+    if let Some(status) = &v.status {
+        ui.rect(0.0, 0.0, w, h, [0.05, 0.06, 0.09, 0.85]);
+        ui.text_centered(cx, cy - 60.0 * s, 48.0 * s, [1.0, 0.55, 0.2, 1.0], "STRAFE");
+        ui.text_centered(cx, cy + 10.0 * s, 16.0 * s, [0.9, 0.9, 0.9, 1.0], status);
+        return;
+    }
+
+    // ---- scope or crosshair ----
+    if v.alive && v.zoom > 0 && v.weapon == WeaponKind::Sniper {
+        let r = h * 0.46;
+        let black = [0.0, 0.0, 0.0, 1.0];
+        ui.rect(0.0, 0.0, w, cy - r, black);
+        ui.rect(0.0, cy + r, w, h - (cy + r), black);
+        let step = 2.0;
+        let mut y = cy - r;
+        while y < cy + r {
+            let dy = (y + step * 0.5 - cy) / r;
+            let half = r * (1.0 - dy * dy).max(0.0).sqrt();
+            ui.rect(0.0, y, cx - half, step, black);
+            ui.rect(cx + half, y, w - (cx + half), step, black);
+            y += step;
+        }
+        ui.rect(cx - r, cy - 0.5 * s, 2.0 * r, 1.0 * s.max(1.0), black);
+        ui.rect(cx - 0.5 * s, cy - r, 1.0 * s.max(1.0), 2.0 * r, black);
+    } else if v.alive {
+        let gap = 4.0 * s + v.spread_px;
+        let len = 7.0 * s;
+        let t = (2.0 * s).round().max(1.0);
+        let outline = [0.0, 0.0, 0.0, 0.6];
+        for (x, y, ww, hh) in [
+            (cx - gap - len, cy - t * 0.5, len, t),
+            (cx + gap, cy - t * 0.5, len, t),
+            (cx - t * 0.5, cy - gap - len, t, len),
+            (cx - t * 0.5, cy + gap, t, len),
+        ] {
+            ui.rect(x - 1.0, y - 1.0, ww + 2.0, hh + 2.0, outline);
+            ui.rect(x, y, ww, hh, CROSSHAIR);
+        }
+    }
+
+    // ---- hitmarker ----
+    if hud.hitmarker > 0.0 {
+        let a = (hud.hitmarker / 0.25).min(1.0);
+        let c = if hud.hitmarker_head { [1.0, 0.25, 0.2, a] } else { [1.0, 1.0, 1.0, a] };
+        let (o, l, t) = (6.0 * s, 9.0 * s, 2.0 * s);
+        diag(ui, cx - o, cy - o, -0.707, -0.707, l, t, c);
+        diag(ui, cx + o, cy - o, 0.707, -0.707, l, t, c);
+        diag(ui, cx - o, cy + o, -0.707, 0.707, l, t, c);
+        diag(ui, cx + o, cy + o, 0.707, 0.707, l, t, c);
+    }
+
+    // ---- damage flash ----
+    if hud.damage_flash > 0.0 {
+        let a = hud.damage_flash.min(1.0) * 0.45;
+        let b = 40.0 * s;
+        for i in 0..4 {
+            let f = 1.0 - i as f32 / 4.0;
+            let c = [0.8, 0.0, 0.0, a * f * 0.5];
+            let o = i as f32 * b * 0.5;
+            ui.rect(0.0, o, w, b * 0.5, c);
+            ui.rect(0.0, h - o - b * 0.5, w, b * 0.5, c);
+            ui.rect(o, 0.0, b * 0.5, h, c);
+            ui.rect(w - o - b * 0.5, 0.0, b * 0.5, h, c);
+        }
+    }
+
+    let panel = [0.0, 0.0, 0.0, 0.45];
+    // ---- health (bottom left) ----
+    if v.alive {
+        let hc = if v.health > 50 { [1.0, 1.0, 1.0, 1.0] } else if v.health > 20 { [1.0, 0.8, 0.3, 1.0] } else { [1.0, 0.3, 0.25, 1.0] };
+        ui.rect(16.0 * s, h - 64.0 * s, 170.0 * s, 48.0 * s, panel);
+        ui.text_shadow(28.0 * s, h - 52.0 * s, 24.0 * s, [1.0, 0.4, 0.35, 1.0], "+");
+        ui.text_shadow(60.0 * s, h - 54.0 * s, 28.0 * s, hc, &format!("{}", v.health.max(0)));
+
+        // ---- ammo (bottom right) ----
+        ui.rect(w - 236.0 * s, h - 64.0 * s, 220.0 * s, 48.0 * s, panel);
+        let def = v.weapon.def();
+        if def.mag > 0 {
+            let ammo_color = if v.mag == 0 { [1.0, 0.3, 0.25, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+            let mag = if v.reloading { "--".to_string() } else { format!("{}", v.mag) };
+            ui.text_right(w - 110.0 * s, h - 54.0 * s, 28.0 * s, ammo_color, &mag);
+            ui.text_shadow(w - 100.0 * s, h - 46.0 * s, 16.0 * s, [0.75, 0.75, 0.75, 1.0], &format!("/ {}", v.reserve));
+        }
+        ui.text_right(w - 24.0 * s, h - 82.0 * s, 14.0 * s, [0.85, 0.85, 0.85, 1.0], def.name);
+        if v.reloading {
+            ui.text_centered(cx, cy + 40.0 * s, 14.0 * s, [1.0, 0.85, 0.4, 1.0], "RELOADING");
+        }
+    }
+
+    // ---- speedometer (bottom center) ----
+    let sc = hud.speed_color;
+    let speed_col = if sc > 0.0 { [0.4, 1.0, 0.5, 1.0] } else if sc < 0.0 { [1.0, 0.45, 0.4, 1.0] } else { [1.0, 1.0, 1.0, 0.9] };
+    ui.text_centered(cx, h - 50.0 * s, 22.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
+    ui.text_centered(cx, h - 24.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], "UPS");
+
+    // ---- top left: timer + net ----
+    let mins = (v.time_left.max(0.0) / 60.0) as u32;
+    let secs = v.time_left.max(0.0) as u32 % 60;
+    ui.rect(cx - 50.0 * s, 8.0 * s, 100.0 * s, 30.0 * s, panel);
+    ui.text_centered(cx, 15.0 * s, 16.0 * s, [1.0, 1.0, 1.0, 1.0], &format!("{mins}:{secs:02}"));
+    ui.text_shadow(10.0 * s, 10.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], &format!("{:.0} FPS  {:.0} MS", v.fps, v.ping));
+
+    // ---- kill feed (top right) ----
+    let mut y = 12.0 * s;
+    let fs = 12.0 * s;
+    for e in &hud.feed {
+        let fade = (6.0 - e.age).clamp(0.0, 1.0);
+        if let Some(info) = &e.info {
+            let wd = Ui::text_width(info, fs) + 16.0 * s;
+            ui.rect(w - wd - 12.0 * s, y, wd, fs + 10.0 * s, [0.0, 0.0, 0.0, 0.4 * fade]);
+            ui.text_shadow(w - wd - 4.0 * s, y + 5.0 * s, fs, [0.85, 0.85, 0.85, fade], info);
+        } else {
+            let weapon = format!(" [{}] ", e.weapon.def().short);
+            let tr: Vec<&str> = tricks::names(e.tricks);
+            let trick_text = if tr.is_empty() { String::new() } else { format!(" {}", tr.join(" ")) };
+            let total = Ui::text_width(&e.killer, fs)
+                + Ui::text_width(&weapon, fs)
+                + Ui::text_width(&e.victim, fs)
+                + Ui::text_width(&trick_text, fs)
+                + 16.0 * s;
+            let x0 = w - total - 12.0 * s;
+            let mine = e.killer_id == v.my_id || e.victim_id == v.my_id;
+            ui.rect(x0, y, total, fs + 10.0 * s, [0.0, 0.0, 0.0, 0.5 * fade]);
+            if mine {
+                ui.rect_outline(x0, y, total, fs + 10.0 * s, 2.0 * s, [0.9, 0.2, 0.2, fade]);
+            }
+            let mut x = x0 + 8.0 * s;
+            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(player_color(e.killer_id), fade), &e.killer);
+            x += ui.text_shadow(x, y + 5.0 * s, fs, [0.9, 0.9, 0.9, fade], &weapon);
+            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(player_color(e.victim_id), fade), &e.victim);
+            ui.text_shadow(x, y + 5.0 * s, fs, [1.0, 0.8, 0.2, fade], &trick_text);
+        }
+        y += fs + 14.0 * s;
+    }
+
+    // ---- trick popup ----
+    if let Some((title, sub, t)) = &hud.popup {
+        let a = (*t).min(1.0);
+        ui.text_centered(cx, h * 0.28, 30.0 * s, [1.0, 0.75, 0.15, a], title);
+        ui.text_centered(cx, h * 0.28 + 40.0 * s, 18.0 * s, [1.0, 1.0, 1.0, a], sub);
+    }
+    if let Some((text, t)) = &hud.banner {
+        let a = t.min(1.0);
+        ui.rect(0.0, h * 0.18, w, 50.0 * s, [0.0, 0.0, 0.0, 0.5 * a]);
+        ui.text_centered(cx, h * 0.18 + 15.0 * s, 20.0 * s, [1.0, 0.9, 0.4, a], text);
+    }
+
+    // ---- death screen ----
+    if !v.alive && v.menu.is_none() {
+        let msg = match &hud.killed_by {
+            Some((name, weapon)) => format!("Killed by {name} ({})", weapon.def().name),
+            None => "You died".to_string(),
+        };
+        ui.text_centered(cx, cy - 20.0 * s, 20.0 * s, [1.0, 0.4, 0.35, 1.0], &msg);
+        ui.text_centered(cx, cy + 14.0 * s, 14.0 * s, [0.9, 0.9, 0.9, 1.0], &format!("Respawning in {:.1}", v.respawn_in));
+    }
+
+    // ---- scoreboard ----
+    if v.show_scores {
+        let mut rows: Vec<&NetPlayer> = v.players.iter().collect();
+        rows.sort_by(|a, b| b.score.cmp(&a.score).then(b.kills.cmp(&a.kills)));
+        let row_h = 26.0 * s;
+        let bw = 620.0 * s;
+        let bh = row_h * (rows.len() as f32 + 2.0) + 10.0 * s;
+        let (x0, y0) = (cx - bw * 0.5, cy - bh * 0.5);
+        ui.rect(x0, y0, bw, bh, [0.03, 0.04, 0.06, 0.85]);
+        let hdr = [0.6, 0.6, 0.65, 1.0];
+        let fs = 13.0 * s;
+        let cols = [x0 + 20.0 * s, x0 + 300.0 * s, x0 + 400.0 * s, x0 + 470.0 * s, x0 + 540.0 * s];
+        let ty = y0 + 12.0 * s;
+        for (x, t) in cols.iter().zip(["PLAYER", "SCORE", "K", "D", "PING"]) {
+            ui.text(*x, ty, fs, hdr, t);
+        }
+        for (i, p) in rows.iter().enumerate() {
+            let ry = y0 + row_h * (i as f32 + 1.4);
+            if p.id == v.my_id {
+                ui.rect(x0 + 6.0 * s, ry - 6.0 * s, bw - 12.0 * s, row_h, [1.0, 1.0, 1.0, 0.08]);
+            }
+            let c = player_color(p.id);
+            let name = if p.bot { format!("{} (BOT)", p.name) } else { p.name.clone() };
+            let alive_a = if p.alive { 1.0 } else { 0.5 };
+            ui.rect(cols[0] - 12.0 * s, ry, 6.0 * s, fs, with_alpha(c, 1.0));
+            ui.text(cols[0], ry, fs, [1.0, 1.0, 1.0, alive_a], &name);
+            ui.text(cols[1], ry, fs, [1.0, 0.85, 0.3, 1.0], &format!("{}", p.score));
+            ui.text(cols[2], ry, fs, [1.0, 1.0, 1.0, 1.0], &format!("{}", p.kills));
+            ui.text(cols[3], ry, fs, [1.0, 1.0, 1.0, 1.0], &format!("{}", p.deaths));
+            let ping = if p.bot { "BOT".to_string() } else { format!("{}", p.ping) };
+            ui.text(cols[4], ry, fs, [0.8, 0.8, 0.8, 1.0], &ping);
+        }
+    }
+
+    // ---- pause menu ----
+    if let Some(m) = &v.menu {
+        ui.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.55]);
+        let lines = [
+            ("PAUSED".to_string(), 32.0, [1.0, 0.55, 0.2, 1.0]),
+            (String::new(), 10.0, [1.0; 4]),
+            ("CLICK or ESC   resume".to_string(), 14.0, [1.0; 4]),
+            (format!("[ / ]   sensitivity  {:.2}", m.sensitivity), 14.0, [1.0; 4]),
+            (format!("- / =   volume  {:.0}%", m.volume * 100.0), 14.0, [1.0; 4]),
+            (format!(", / .   fov  {:.0}", m.fov), 14.0, [1.0; 4]),
+            ("F11     fullscreen".to_string(), 14.0, [1.0; 4]),
+            ("F10     quit".to_string(), 14.0, [1.0; 4]),
+            (String::new(), 10.0, [1.0; 4]),
+            ("WASD move  SPACE/WHEEL jump  CTRL crouch  SHIFT walk".to_string(), 11.0, [0.75, 0.75, 0.75, 1.0]),
+            ("1 AK47  2 DEAGLE  3 KNIFE  4 AWP  Q last weapon  R reload".to_string(), 11.0, [0.75, 0.75, 0.75, 1.0]),
+            ("RMB scope  TAB scores".to_string(), 11.0, [0.75, 0.75, 0.75, 1.0]),
+        ];
+        let mut y = cy - 150.0 * s;
+        for (text, size, color) in lines {
+            ui.text_centered(cx, y, size * s, color, &text);
+            y += (size + 14.0) * s;
+        }
+    }
+}

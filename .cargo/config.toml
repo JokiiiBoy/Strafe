@@ -1,0 +1,4 @@
+# Rust-Engine is a private repository: let cargo use your normal git
+# credentials (SSH agent / credential helper) to fetch it.
+[net]
+git-fetch-with-cli = true
