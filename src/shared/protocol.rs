@@ -121,7 +121,7 @@ pub mod tricks {
     pub const COLLATERAL: u16 = 32;
     pub const SPEED: u16 = 64;
     pub const MIDAIR: u16 = 128;
-    pub const KNIFE: u16 = 256;
+    pub const SMASH: u16 = 256;
     pub const QUICKSCOPE: u16 = 512;
     pub const WALLBANG: u16 = 1024;
     pub const TELEFRAG: u16 = 2048;
@@ -142,7 +142,7 @@ pub mod tricks {
         (COLLATERAL, "COLLATERAL", 200),
         (SPEED, "SPEEDY", 75),
         (MIDAIR, "MIDAIR", 75),
-        (KNIFE, "SLICED", 100),
+        (SMASH, "SMASHED", 100),
     ];
 
     pub fn names(flags: u16) -> Vec<&'static str> {
@@ -159,6 +159,8 @@ pub enum GameEvent {
     Kill { killer: u8, victim: u8, weapon: WeaponKind, tricks: u16, score: i32 },
     Hit { shooter: u8, victim: u8, damage: u16, headshot: bool },
     Shot { shooter: u8, weapon: WeaponKind, from: Vec3, to: Vec3, impacts: Vec<(Vec3, Vec3)> },
+    /// Shotgun blast: where each pellet stopped, plus wall marks.
+    Pellets { shooter: u8, weapon: WeaponKind, from: Vec3, ends: Vec<Vec3>, impacts: Vec<(Vec3, Vec3)> },
     Info { text: String },
     /// An explosion (rocket, grenade, shock ball, shock combo).
     Explosion { pos: Vec3, radius: f32, combo: bool },

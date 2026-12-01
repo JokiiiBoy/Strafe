@@ -66,7 +66,7 @@ impl Bot {
             stuck_timer: 0.0,
             last_pos: Vec3::ZERO,
             burst: 0.0,
-            want: WeaponKind::Rifle,
+            want: WeaponKind::Machinegun,
             yaw: 0.0,
             pitch: 0.0,
         }
@@ -81,21 +81,17 @@ impl Bot {
 
     pub fn pick_weapon(&mut self) -> WeaponKind {
         let r = self.rand();
-        self.want = if r < 0.3 {
-            WeaponKind::Rifle
-        } else if r < 0.42 {
-            WeaponKind::Sniper
-        } else if r < 0.5 {
-            WeaponKind::Pistol
-        } else if r < 0.66 {
-            WeaponKind::Rocket
-        } else if r < 0.76 {
-            WeaponKind::Shock
-        } else if r < 0.88 {
-            WeaponKind::Lightning
-        } else {
-            WeaponKind::Grenade
-        };
+        const PREFS: [(f32, WeaponKind); 8] = [
+            (0.18, WeaponKind::Rocket),
+            (0.32, WeaponKind::Flak),
+            (0.46, WeaponKind::Shock),
+            (0.58, WeaponKind::Railgun),
+            (0.70, WeaponKind::Lightning),
+            (0.82, WeaponKind::Shotgun),
+            (0.90, WeaponKind::Grenade),
+            (1.01, WeaponKind::Machinegun),
+        ];
+        self.want = PREFS.iter().find(|(p, _)| r < *p).map_or(WeaponKind::Machinegun, |(_, w)| *w);
         self.enemy = None;
         self.want
     }
@@ -128,10 +124,19 @@ impl Bot {
         let want = if has(self.want) {
             self.want
         } else {
-            [WeaponKind::Rocket, WeaponKind::Shock, WeaponKind::Lightning, WeaponKind::Grenade, WeaponKind::Sniper, WeaponKind::Rifle, WeaponKind::Pistol]
-                .into_iter()
-                .find(|w| has(*w))
-                .unwrap_or(WeaponKind::Knife)
+            [
+                WeaponKind::Rocket,
+                WeaponKind::Flak,
+                WeaponKind::Shock,
+                WeaponKind::Railgun,
+                WeaponKind::Lightning,
+                WeaponKind::Shotgun,
+                WeaponKind::Grenade,
+                WeaponKind::Machinegun,
+            ]
+            .into_iter()
+            .find(|w| has(*w))
+            .unwrap_or(WeaponKind::Hammer)
         };
         if me.weapon.current != want {
             cmd.select = want.slot();
@@ -186,19 +191,20 @@ impl Bot {
             let off = wrap(want_yaw - self.yaw).abs() + (want_pitch - self.pitch).abs();
             let on_target = off < (0.6 / dist.max(1.0)).max(0.02);
 
-            if me.weapon.current == WeaponKind::Sniper && me.weapon.zoom == 0 && dist > 12.0 && self.seen_for > 0.1 {
+            if me.weapon.current == WeaponKind::Railgun && me.weapon.zoom == 0 && dist > 25.0 && self.seen_for > 0.1 {
                 cmd.buttons |= buttons::ALT; // scope in
             }
             let mut shooting = false;
             if self.seen_for > reaction && on_target {
                 match me.weapon.current {
-                    WeaponKind::Rifle => {
-                        // Short bursts so recoil resets.
+                    WeaponKind::Hammer => {} // handled below
+                    WeaponKind::Machinegun => {
+                        // Bursts, so it's not a laser.
                         self.burst += TICK_DT;
-                        if self.burst < 0.35 {
+                        if self.burst < 0.5 {
                             cmd.buttons |= buttons::ATTACK;
                             shooting = true;
-                        } else if self.burst > 0.6 {
+                        } else if self.burst > 0.75 {
                             self.burst = 0.0;
                         }
                     }
@@ -210,11 +216,19 @@ impl Bot {
                     }
                 }
             }
-            if !shooting {
-                cmd.side = self.strafe as i8;
-            }
-            if dist < 3.0 {
-                cmd.forward = -1;
+            if me.weapon.current == WeaponKind::Hammer {
+                // Charge up while running in, smash when close.
+                cmd.forward = 1;
+                if dist > 1.8 {
+                    cmd.buttons |= buttons::ATTACK;
+                }
+            } else {
+                if !shooting {
+                    cmd.side = self.strafe as i8;
+                }
+                if dist < 3.0 {
+                    cmd.forward = -1;
+                }
             }
         } else {
             self.enemy = None;
@@ -231,12 +245,6 @@ impl Bot {
             // Bunny hop now and then, like a real player.
             if me.mv.horizontal_speed() > cfg.max_speed * 0.7 && self.rand() < 0.02 {
                 cmd.buttons |= buttons::JUMP;
-            }
-            if me.weapon.current != WeaponKind::Knife {
-                let def = me.weapon.current.def();
-                if me.weapon.mags[me.weapon.current.index()] < def.mag / 2 {
-                    cmd.buttons |= buttons::RELOAD;
-                }
             }
             if me.weapon.zoom > 0 && self.seq.is_multiple_of(2) {
                 cmd.buttons |= buttons::ALT; // cycle zoom back out

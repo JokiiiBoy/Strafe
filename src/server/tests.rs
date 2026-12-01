@@ -54,9 +54,9 @@ fn team_deathmatch_counts_team_kills() {
     assert!(server.team_scores[0] + server.team_scores[1] > 0);
 }
 
-/// Put two players on either side of the thin wallbang panel and fire an AWP through it.
+/// Put two players on either side of the thin wallbang panel and rail them through it.
 #[test]
-fn awp_wallbang_kills_through_thin_panel() {
+fn railgun_wallbang_kills_through_thin_panel() {
     let mut server = quiet_server(ServerConfig::default());
     server.set_bot_count(2);
     for p in server.players.iter_mut() {
@@ -67,19 +67,18 @@ fn awp_wallbang_kills_through_thin_panel() {
     server.players[0].state.mv.pos = Vec3::new(-16.0, 0.0, -4.0);
     server.players[1].state.mv.pos = Vec3::new(-8.0, 0.0, -4.0);
     let eye = server.players[0].state.mv.eye();
-    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
-    let shot = Shot { weapon: WeaponKind::Sniper, origin: eye, dir: (target - eye).normalize(), scoped: true, alt: false };
+    let target = server.players[1].state.mv.eye();
+    let shot = Shot { scoped: true, ..Shot::new(WeaponKind::Railgun, eye, (target - eye).normalize()) };
     server.fire(0, shot, server.tick as f32);
     assert!(!server.players[1].state.alive, "victim survived with {} hp", server.players[1].state.health);
     let wallbang = server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::WALLBANG != 0));
     assert!(wallbang, "kill wasn't flagged as a wallbang");
 
-    // The AK can't kill through the panel with a body shot (but does damage).
+    // The machinegun doesn't go through walls at all.
     server.players[1].state = PlayerState { alive: true, health: 100, mv: MoveState { pos: Vec3::new(-8.0, 0.0, -4.0), ..Default::default() }, ..Default::default() };
-    let shot = Shot { weapon: WeaponKind::Rifle, ..shot };
+    let shot = Shot { weapon: WeaponKind::Machinegun, ..shot };
     server.fire(0, shot, server.tick as f32);
-    let hp = server.players[1].state.health;
-    assert!(hp < 100 && hp > 60, "AK through panel left {hp} hp");
+    assert_eq!(server.players[1].state.health, 100);
 }
 
 #[test]
@@ -96,7 +95,7 @@ fn no_friendly_fire_in_team_modes() {
     server.players[1].state.mv.pos = Vec3::new(24.0, 0.0, 20.0);
     let eye = server.players[0].state.mv.eye();
     let dir = (server.players[1].state.mv.pos + Vec3::Y - eye).normalize();
-    server.fire(0, Shot { weapon: WeaponKind::Sniper, origin: eye, dir, scoped: true, alt: false }, server.tick as f32);
+    server.fire(0, Shot::new(WeaponKind::Railgun, eye, dir), server.tick as f32);
     assert_eq!(server.players[1].state.health, 100);
 }
 
@@ -134,7 +133,66 @@ fn duel() -> Server {
 
 fn shot_at(server: &Server, from: usize, target: Vec3, weapon: WeaponKind, alt: bool) -> Shot {
     let eye = server.players[from].state.mv.eye();
-    Shot { weapon, origin: eye, dir: (target - eye).normalize(), scoped: false, alt }
+    Shot { alt, ..Shot::new(weapon, eye, (target - eye).normalize()) }
+}
+
+#[test]
+fn shotgun_shreds_up_close() {
+    let mut server = duel();
+    server.players[1].state.mv.pos = Vec3::new(-17.0, 0.0, 30.0);
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let shot = Shot { seed: 5, ..shot_at(&server, 0, target, WeaponKind::Shotgun, false) };
+    server.fire(0, shot, server.tick as f32);
+    let hp = server.players[1].state.health;
+    assert!(hp <= 40, "point-blank blast left {hp} hp");
+    let pellets = server.events.iter().find_map(|(_, _, e)| match e {
+        GameEvent::Pellets { ends, .. } => Some(ends.len()),
+        _ => None,
+    });
+    assert_eq!(pellets, Some(14));
+}
+
+#[test]
+fn charged_hammer_smashes_and_launches() {
+    let mut server = duel();
+    server.players[1].state.mv.pos = Vec3::new(-18.6, 0.0, 30.0);
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let weak = Shot { power: 0.0, ..shot_at(&server, 0, target, WeaponKind::Hammer, false) };
+    server.fire(0, weak, server.tick as f32);
+    let hp = server.players[1].state.health;
+    assert!((60..=70).contains(&hp), "tap did {hp}");
+    assert!(server.players[1].state.mv.vel.length() > 3.0, "victim got knocked back");
+    server.players[1].state.mv.vel = Vec3::ZERO;
+    server.fire(0, shot_at(&server, 0, target, WeaponKind::Hammer, false), server.tick as f32);
+    assert!(!server.players[1].state.alive, "full charge kills");
+    let smashed = server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::SMASH != 0));
+    assert!(smashed);
+
+    // Hammer jump: smash the floor at full charge and fly.
+    let mut ps = server.players[0].state;
+    ps.mv.on_ground = true;
+    ps.mv.vel = Vec3::ZERO;
+    assert!(crate::shared::player::hammer_jump(&mut ps, Vec3::new(0.0, -1.0, 0.0), 1.0, &server.map.world));
+    assert!(ps.mv.vel.y > 8.0 && !ps.mv.on_ground, "{:?}", ps.mv.vel);
+}
+
+#[test]
+fn flak_and_rocket_fan_launch_several() {
+    let mut server = duel();
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    server.fire(0, shot_at(&server, 0, target, WeaponKind::Flak, false), server.tick as f32);
+    assert_eq!(server.projectiles.len(), 8);
+    for _ in 0..TICK_RATE * 3 / 2 {
+        server.step_projectiles();
+    }
+    let hp = server.players[1].state.health;
+    assert!(hp < 60, "most flak chunks should hit at 6 m, left {hp}");
+    assert!(server.projectiles.is_empty(), "chunks fizzle out");
+
+    server.fire(0, shot_at(&server, 0, target + Vec3::Y * 5.0, WeaponKind::Rocket, true), server.tick as f32);
+    assert_eq!(server.projectiles.len(), 3, "rocket fan");
+    let launches = server.events.iter().filter(|(_, _, e)| matches!(e, GameEvent::Launch { .. })).count();
+    assert_eq!(launches, 2, "one launch event per trigger pull");
 }
 
 #[test]
@@ -229,7 +287,7 @@ fn arena_loadout_and_weapon_pickups() {
         server.players[i].protected = 0.0;
     }
     let ws = server.players[0].state.weapon;
-    assert!(ws.owns(WeaponKind::Rifle) && ws.owns(WeaponKind::Translocator));
+    assert!(ws.owns(WeaponKind::Machinegun) && ws.owns(WeaponKind::Hammer) && ws.owns(WeaponKind::Translocator));
     assert!(!ws.owns(WeaponKind::Rocket), "rockets are a pickup");
     let k = server.map.items.iter().position(|it| it.kind == ItemKind::Weapon(WeaponKind::Rocket)).unwrap();
     server.players[0].state.mv.pos = server.map.items[k].pos;
@@ -272,13 +330,13 @@ fn plugins_hook_into_the_server() {
     )
     .unwrap();
     server.plugins = Some(p);
-    // A 36-damage AK body shot becomes 72.
+    // A 9-damage machinegun body shot becomes 18.
     let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
-    let shot = shot_at(&server, 0, target, WeaponKind::Rifle, false);
-    let shot = Shot { dir: (target - shot.origin).normalize(), ..shot };
+    let shot = shot_at(&server, 0, target, WeaponKind::Machinegun, false);
     server.fire(0, shot, server.tick as f32);
     let hp = server.players[1].state.health;
-    assert!((25..=32).contains(&hp), "damage hook didn't double: {hp}");
+    assert_eq!(hp, 82, "damage hook didn't double");
+    server.players[1].state.health = 10;
     server.fire(0, shot, server.tick as f32);
     assert!(!server.players[1].state.alive);
     assert!(server.players[0].score >= 1100, "kill hook score {}", server.players[0].score);

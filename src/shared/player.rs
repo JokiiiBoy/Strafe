@@ -1,7 +1,7 @@
 //! Player state, user commands and the per-tick simulation step.
 
 use super::movement::{pmove, MoveConfig, MoveEvents, MoveInput, MoveState};
-use super::weapons::{step_weapon, WeaponEvents, WeaponInput, WeaponKind, WeaponState};
+use super::weapons::{step_weapon, FireMode, WeaponEvents, WeaponInput, WeaponKind, WeaponState, HAMMER_JUMP};
 use rust_engine::collision::CollisionWorld;
 use rust_engine::glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,30 @@ pub fn simulate(id: u8, ps: &mut PlayerState, cmd: &UserCmd, cfg: &MoveConfig, w
         seed,
         dt,
     );
+    if let Some(shot) = ev.weapon.shot.filter(|s| s.weapon.def().fire == FireMode::Melee) {
+        hammer_jump(ps, shot.dir, shot.power, world);
+    }
     ev
+}
+
+/// Smashing the floor or a wall with the impact hammer launches you away
+/// from it. Part of the shared simulation so it's predicted like movement.
+pub fn hammer_jump(ps: &mut PlayerState, dir: Vec3, power: f32, world: &CollisionWorld) -> bool {
+    let eye = ps.mv.eye();
+    let range = WeaponKind::Hammer.def().range;
+    let tr = world.trace_ray(eye, eye + dir * range);
+    if !tr.hit() {
+        return false;
+    }
+    let push = HAMMER_JUMP.0 + (HAMMER_JUMP.1 - HAMMER_JUMP.0) * power;
+    let n = if tr.normal == Vec3::ZERO { -dir } else { tr.normal };
+    // Mostly away from the surface you hit, a bit back along your aim.
+    let away = (n * 0.7 - dir * 0.3).normalize_or(n);
+    ps.mv.vel += away * push;
+    if ps.mv.vel.y > 0.5 {
+        ps.mv.on_ground = false;
+    }
+    true
 }
 
 /// Hit test volumes for a player at `pos` (feet).

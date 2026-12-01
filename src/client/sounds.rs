@@ -1,12 +1,22 @@
 //! All game sounds are synthesized at startup: no audio files needed.
+//!
+//! A tiny modular synth: noise sources, resonant state-variable filters,
+//! FM operators, saturation and a Schroeder room reverb. Most weapons get a
+//! few variations (different noise and slight pitch shifts) so rapid fire
+//! doesn't sound like a machine-gunned sample.
 
+use crate::shared::weapons::WeaponKind;
 use rust_engine::audio::Sound;
+use std::cell::Cell;
+use std::f32::consts::{PI, TAU};
 
-const RATE: u32 = 44100;
+const RATE: f32 = 44100.0;
+
+// ------------------------------------------------------------------ building blocks
 
 struct Noise(u32);
 impl Noise {
-    fn next(&mut self) -> f32 {
+    fn white(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -14,140 +24,548 @@ impl Noise {
     }
 }
 
-fn synth(duration: f32, seed: u32, mut f: impl FnMut(f32, f32) -> f32) -> Sound {
-    let n = (duration * RATE as f32) as usize;
-    let mut noise = Noise(seed);
-    let mut out: Vec<f32> = (0..n).map(|i| f(i as f32 / RATE as f32, noise.next())).collect();
+/// Brown-ish noise (integrated white noise): rumbles.
+struct Brown(f32);
+impl Brown {
+    fn run(&mut self, white: f32) -> f32 {
+        self.0 = (self.0 + white * 0.06) * 0.985;
+        self.0 * 4.0
+    }
+}
+
+/// Resonant state-variable filter (Chamberlin). Cutoff in Hz, q ≥ 0.5.
+#[derive(Default)]
+struct Svf {
+    low: f32,
+    band: f32,
+}
+
+struct SvfOut {
+    low: f32,
+    band: f32,
+    high: f32,
+}
+
+impl Svf {
+    fn run(&mut self, x: f32, cutoff: f32, q: f32) -> SvfOut {
+        let f = 2.0 * (PI * cutoff.clamp(20.0, RATE * 0.2) / RATE).sin();
+        let damp = 1.0 / q.max(0.5);
+        self.low += f * self.band;
+        let high = x - self.low - damp * self.band;
+        self.band += f * high;
+        SvfOut { low: self.low, band: self.band, high }
+    }
+}
+
+/// Phase-accumulating oscillator, so pitch sweeps stay smooth.
+#[derive(Default)]
+struct Osc(f32);
+impl Osc {
+    fn sine(&mut self, hz: f32) -> f32 {
+        self.0 = (self.0 + hz / RATE).fract();
+        (self.0 * TAU).sin()
+    }
+    fn saw(&mut self, hz: f32) -> f32 {
+        self.0 = (self.0 + hz / RATE).fract();
+        self.0 * 2.0 - 1.0
+    }
+    fn square(&mut self, hz: f32) -> f32 {
+        self.0 = (self.0 + hz / RATE).fract();
+        if self.0 < 0.5 {
+            1.0
+        } else {
+            -1.0
+        }
+    }
+}
+
+/// Two-operator FM voice.
+#[derive(Default)]
+struct Fm {
+    carrier: f32,
+    modulator: f32,
+}
+impl Fm {
+    fn run(&mut self, hz: f32, ratio: f32, index: f32) -> f32 {
+        self.modulator = (self.modulator + hz * ratio / RATE).fract();
+        let m = (self.modulator * TAU).sin() * index;
+        self.carrier = (self.carrier + hz / RATE).fract();
+        (self.carrier * TAU + m).sin()
+    }
+}
+
+fn decay(t: f32, rate: f32) -> f32 {
+    (-t * rate).exp()
+}
+
+/// Fast attack, exponential decay.
+fn ad(t: f32, attack: f32, rate: f32) -> f32 {
+    (t / attack).min(1.0) * (-(t - attack).max(0.0) * rate).exp()
+}
+
+/// Soft clipping.
+fn drive(x: f32, amount: f32) -> f32 {
+    (x * amount).tanh()
+}
+
+/// Schroeder reverb: 4 parallel combs into 2 series allpasses.
+fn reverb(dry: &[f32], room: f32, wet: f32, tail: f32) -> Vec<f32> {
+    let extra = (tail * RATE) as usize;
+    let n = dry.len() + extra;
+    let combs = [1116, 1188, 1277, 1356].map(|d| (d as f32 * room) as usize);
+    let allpasses = [556, 441].map(|d| (d as f32 * room) as usize);
+    let feedback = 0.78;
+    let mut out = vec![0.0f32; n];
+    for &d in &combs {
+        let mut buf = vec![0.0f32; d.max(1)];
+        let mut lp = 0.0;
+        for (i, o) in out.iter_mut().enumerate() {
+            let x = dry.get(i).copied().unwrap_or(0.0);
+            let k = i % buf.len();
+            let y = buf[k];
+            lp += 0.45 * (y - lp); // damping: highs die first
+            buf[k] = x + lp * feedback;
+            *o += y * 0.25;
+        }
+    }
+    for &d in &allpasses {
+        let mut buf = vec![0.0f32; d.max(1)];
+        for (i, o) in out.iter_mut().enumerate() {
+            let k = i % buf.len();
+            let y = buf[k];
+            let v = *o + y * 0.5;
+            buf[k] = v;
+            *o = y - v * 0.5;
+        }
+    }
+    (0..n).map(|i| dry.get(i).copied().unwrap_or(0.0) + out[i] * wet).collect()
+}
+
+/// Render `duration` seconds of `f(t, white_noise)`, then normalize.
+fn render(duration: f32, seed: u32, mut f: impl FnMut(f32, f32) -> f32) -> Vec<f32> {
+    let n = (duration * RATE) as usize;
+    let mut noise = Noise(seed.wrapping_mul(2_654_435_761).max(1));
+    (0..n).map(|i| f(i as f32 / RATE, noise.white())).collect()
+}
+
+fn finish(mut out: Vec<f32>, gain: f32) -> Sound {
     let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
     for s in &mut out {
-        *s *= 0.9 / peak;
+        *s *= gain / peak;
     }
-    // Short fade-out to avoid clicks.
-    let fade = (RATE as f32 * 0.005) as usize;
+    // Short fades to avoid clicks.
+    let fade = (RATE * 0.004) as usize;
     let len = out.len();
     for i in 0..fade.min(len) {
         out[len - 1 - i] *= i as f32 / fade as f32;
     }
-    Sound::from_samples(RATE, out)
+    Sound::from_samples(RATE as u32, out)
 }
 
-fn sine(t: f32, hz: f32) -> f32 {
-    (t * hz * std::f32::consts::TAU).sin()
+fn synth(duration: f32, seed: u32, f: impl FnMut(f32, f32) -> f32) -> Sound {
+    finish(render(duration, seed, f), 0.9)
 }
 
-/// One-pole low-pass filter.
-struct Lp(f32);
-impl Lp {
-    fn run(&mut self, x: f32, a: f32) -> f32 {
-        self.0 += a * (x - self.0);
-        self.0
+/// Synthesize with room reverb (`room` scales the room size, `wet` the mix).
+fn synth_room(duration: f32, seed: u32, room: f32, wet: f32, f: impl FnMut(f32, f32) -> f32) -> Sound {
+    let dry = render(duration, seed, f);
+    finish(reverb(&dry, room, wet, 0.25 * room), 0.9)
+}
+
+/// A few variations of one sound, played round-robin.
+pub struct Bank {
+    sounds: Vec<Sound>,
+    next: Cell<usize>,
+}
+
+impl Bank {
+    fn new(count: u32, mut make: impl FnMut(u32, f32) -> Sound) -> Self {
+        // Variation k: its own noise seed and a slight pitch offset.
+        let pitch = [1.0, 0.96, 1.04, 0.93, 1.07];
+        Self { sounds: (0..count).map(|k| make(k * 7919 + 1, pitch[k as usize % pitch.len()])).collect(), next: Cell::new(0) }
+    }
+    pub fn get(&self) -> &Sound {
+        let i = self.next.get();
+        self.next.set((i + 1) % self.sounds.len());
+        &self.sounds[i]
     }
 }
 
-fn gunshot(duration: f32, body_lp: f32, decay: f32, thump_hz: f32, crack: f32, seed: u32) -> Sound {
-    let mut lp = Lp(0.0);
-    let mut lp2 = Lp(0.0);
-    synth(duration, seed, move |t, n| {
-        let body = lp.run(n, body_lp) * (-t * decay).exp() * 1.4;
-        let tail = lp2.run(n, body_lp * 0.3) * (-t * decay * 0.35).exp() * 0.6;
-        let thump = sine(t, thump_hz * (1.0 - t * 2.0).max(0.4)) * (-t * 28.0).exp() * 0.9;
-        let snap = n * (-t * 160.0).exp() * crack;
-        body + tail + thump + snap
+// ------------------------------------------------------------------ instruments
+
+/// Gunshot: noise crack through a sweeping filter, a sub thump with a pitch
+/// drop, saturation, and a room tail.
+struct Shot {
+    duration: f32,
+    /// Filter cutoff at the start and how fast it falls.
+    bright: f32,
+    sweep: f32,
+    /// Body decay rate.
+    decay: f32,
+    thump_hz: f32,
+    thump: f32,
+    crack: f32,
+    drive: f32,
+    room: f32,
+    wet: f32,
+}
+
+fn gunshot(s: &Shot, seed: u32, pitch: f32) -> Sound {
+    let mut f = Svf::default();
+    let mut tail = Svf::default();
+    let mut sub = Osc::default();
+    let mut brown = Brown(0.0);
+    synth_room(s.duration, seed, s.room, s.wet, move |t, n| {
+        let cutoff = s.bright * pitch * decay(t, s.sweep) + 200.0;
+        let body = f.run(n, cutoff, 0.9).low * decay(t, s.decay) * 1.6;
+        let rumble = tail.run(brown.run(n), 400.0, 0.7).low * decay(t, s.decay * 0.3) * 0.8;
+        let thump = sub.sine(s.thump_hz * pitch * (0.45 + 0.55 * decay(t, 25.0))) * ad(t, 0.002, 22.0) * s.thump;
+        let snap = n * decay(t, 220.0) * s.crack;
+        drive(body + rumble + thump + snap, s.drive)
     })
 }
 
+/// Metallic clank: a cluster of inharmonic partials.
+fn clank(t: f32, base: f32, rate: f32) -> f32 {
+    [1.0, 2.76, 5.4, 8.93].iter().zip([1.0, 0.6, 0.35, 0.2]).map(|(r, a)| (t * base * r * TAU).sin() * a).sum::<f32>() * decay(t, rate)
+}
+
+fn click_at(t: f32, t0: f32, n: f32, base: f32) -> f32 {
+    if t < t0 {
+        return 0.0;
+    }
+    let u = t - t0;
+    n * decay(u, 300.0) * 0.6 + clank(u, base, 60.0) * 0.5
+}
+
 pub struct Sounds {
-    pub rifle: Sound,
-    pub pistol: Sound,
-    pub sniper: Sound,
-    pub knife: Sound,
-    pub step: Sound,
+    pub hammer_charge: Sound,
+    pub hammer: Bank,
+    pub machinegun: Bank,
+    pub shotgun: Bank,
+    pub flak: Bank,
+    pub flak_shell: Sound,
+    pub rocket: Bank,
+    pub rocket_fan: Sound,
+    pub grenade: Bank,
+    pub shock: Bank,
+    pub shock_ball: Sound,
+    pub lightning: Bank,
+    pub railgun: Sound,
+    pub transloc: Sound,
+    pub teleport: Sound,
+    pub explosion: Bank,
+    pub combo: Sound,
+    pub step: Bank,
     pub land: Sound,
+    pub jump: Sound,
     pub hit: Sound,
     pub headshot: Sound,
     pub kill: Sound,
     pub dry: Sound,
     pub reload: Sound,
     pub scope: Sound,
-    pub hurt: Sound,
-    pub rocket: Sound,
-    pub explosion: Sound,
-    pub grenade: Sound,
-    pub shock: Sound,
-    pub shock_ball: Sound,
-    pub lightning: Sound,
-    pub transloc: Sound,
-    pub teleport: Sound,
-    pub pickup: Sound,
+    pub hurt: Bank,
+    pub pickup_weapon: Sound,
+    pub pickup_health: Sound,
+    pub pickup_mega: Sound,
 }
 
 impl Sounds {
     pub fn new() -> Self {
-        let mut lp = Lp(0.0);
-        let mut lp_land = Lp(0.0);
-        let mut bp = (Lp(0.0), Lp(0.0));
+        let mg = Shot { duration: 0.32, bright: 6500.0, sweep: 30.0, decay: 30.0, thump_hz: 110.0, thump: 0.9, crack: 0.5, drive: 1.6, room: 0.8, wet: 0.25 };
+        let ssg = Shot { duration: 0.9, bright: 5000.0, sweep: 9.0, decay: 9.0, thump_hz: 62.0, thump: 1.5, crack: 0.9, drive: 2.2, room: 1.2, wet: 0.4 };
         Self {
-            rifle: gunshot(0.45, 0.35, 16.0, 95.0, 0.7, 11),
-            pistol: gunshot(0.4, 0.45, 18.0, 130.0, 0.9, 23),
-            sniper: gunshot(1.1, 0.22, 7.0, 55.0, 1.2, 37),
-            knife: synth(0.2, 41, move |t, n| {
-                let hi = bp.0.run(n, 0.5);
-                let band = hi - bp.1.run(hi, 0.05);
-                band * (t / 0.2 * std::f32::consts::PI).sin().powi(2)
+            hammer_charge: synth(1.0, 3, {
+                let mut osc = Osc::default();
+                let mut osc2 = Osc::default();
+                let mut f = Svf::default();
+                move |t, n| {
+                    // Rising pneumatic whine with a rattling motor underneath.
+                    let hz = 70.0 + t * t * 260.0;
+                    let motor = f.run(osc.saw(hz) + n * 0.3, 600.0 + t * 1800.0, 3.0).band;
+                    let whine = osc2.sine(hz * 4.0) * 0.25 * t;
+                    (motor + whine) * (t / 0.05).min(1.0) * 0.8
+                }
             }),
-            step: synth(0.09, 53, move |t, n| lp.run(n, 0.12) * (-t * 55.0).exp() + sine(t, 70.0) * (-t * 60.0).exp() * 0.3),
-            land: synth(0.2, 67, move |t, n| lp_land.run(n, 0.06) * (-t * 25.0).exp() + sine(t, 55.0) * (-t * 30.0).exp() * 0.8),
-            hit: synth(0.07, 71, |t, _| sine(t, 1400.0) * (-t * 55.0).exp()),
-            headshot: synth(0.45, 79, |t, _| {
-                (sine(t, 2350.0) + 0.6 * sine(t, 3720.0) + 0.3 * sine(t, 5100.0)) * (-t * 11.0).exp()
+            hammer: Bank::new(3, |seed, p| {
+                let mut f = Svf::default();
+                let mut sub = Osc::default();
+                synth_room(0.6, seed, 0.9, 0.3, move |t, n| {
+                    // Hiss of air, a heavy thud and a ringing plate.
+                    let hiss = f.run(n, 3000.0 * p, 1.0).high * decay(t, 18.0) * 0.7;
+                    let thud = sub.sine(80.0 * p * (0.5 + 0.5 * decay(t, 20.0))) * ad(t, 0.002, 14.0) * 1.4;
+                    let ring = clank(t, 310.0 * p, 9.0) * 0.35;
+                    drive(hiss + thud + ring, 1.8)
+                })
             }),
-            kill: synth(0.25, 83, |t, _| {
-                let a = sine(t, 880.0) * (-t * 30.0).exp();
-                let b = if t > 0.08 { sine(t, 1320.0) * (-(t - 0.08) * 18.0).exp() } else { 0.0 };
-                a + b
+            machinegun: Bank::new(4, |seed, p| {
+                let s = &mg;
+                let shot = gunshot(s, seed, p);
+                // Add the bolt's mechanical tick.
+                let mut v = shot.samples().to_vec();
+                let mut nz = Noise(seed + 5);
+                for (i, x) in v.iter_mut().enumerate().take((RATE * 0.06) as usize) {
+                    let t = i as f32 / RATE;
+                    *x += click_at(t, 0.035, nz.white(), 1900.0 * p) * 0.25;
+                }
+                finish(v, 0.9)
             }),
-            dry: synth(0.03, 89, |t, n| n * (-t * 300.0).exp() + sine(t, 3000.0) * (-t * 200.0).exp()),
-            reload: synth(0.5, 97, |t, n| {
-                let click = |t0: f32| if t >= t0 { (n * 0.7 + sine(t, 2200.0)) * (-(t - t0) * 120.0).exp() } else { 0.0 };
-                click(0.0) + click(0.32) * 1.2
+            shotgun: Bank::new(2, |seed, p| {
+                let blast = gunshot(&ssg, seed, p);
+                // Break-action clack after the boom.
+                let mut v = blast.samples().to_vec();
+                v.resize((RATE * 1.0) as usize, 0.0);
+                let mut nz = Noise(seed + 9);
+                for (i, x) in v.iter_mut().enumerate() {
+                    let t = i as f32 / RATE;
+                    *x += click_at(t, 0.62, nz.white(), 1300.0) * 0.22 + click_at(t, 0.78, nz.white(), 1600.0) * 0.28;
+                }
+                finish(v, 0.9)
             }),
-            scope: synth(0.05, 101, |t, n| n * (-t * 150.0).exp() * 0.5 + sine(t, 1800.0) * (-t * 90.0).exp()),
-            hurt: synth(0.18, 103, |t, n| (sine(t, 160.0) + n * 0.3) * (-t * 18.0).exp()),
-            rocket: {
-                let mut lp = Lp(0.0);
-                synth(0.6, 107, move |t, n| {
-                    let whoosh = lp.run(n, 0.08 + t * 0.2) * (t / 0.05).min(1.0) * (-t * 4.0).exp() * 1.5;
-                    whoosh + sine(t, 70.0) * (-t * 20.0).exp() * 0.7
+            flak: Bank::new(3, |seed, p| {
+                let mut f = Svf::default();
+                let mut sub = Osc::default();
+                let mut brown = Brown(0.0);
+                synth_room(0.7, seed, 1.0, 0.35, move |t, n| {
+                    // Deep "chunk" plus metal shrapnel rattle.
+                    let boom = sub.sine(55.0 * p * (0.6 + 0.4 * decay(t, 12.0))) * ad(t, 0.003, 9.0) * 1.3;
+                    let blast = f.run(brown.run(n), 900.0 * p, 0.8).low * decay(t, 10.0);
+                    let rattle = clank(t, 720.0 * p, 22.0) * 0.4 + clank((t - 0.03).max(0.0), 1150.0 * p, 30.0) * 0.25;
+                    drive(boom + blast + rattle + n * decay(t, 120.0) * 0.4, 2.0)
+                })
+            }),
+            flak_shell: {
+                let mut sub = Osc::default();
+                let mut f = Svf::default();
+                synth_room(0.6, 21, 1.0, 0.3, move |t, n| {
+                    let thunk = sub.sine(70.0 * (0.6 + 0.4 * decay(t, 10.0))) * ad(t, 0.004, 9.0);
+                    let air = f.run(n, 500.0 + 2500.0 * decay(t, 6.0), 1.5).band * decay(t, 5.0) * 0.8;
+                    drive(thunk + air, 1.5)
                 })
             },
-            explosion: {
-                let mut lp = Lp(0.0);
-                let mut lp2 = Lp(0.0);
-                synth(1.4, 109, move |t, n| {
-                    let rumble = lp.run(n, 0.04) * (-t * 3.0).exp() * 3.0;
-                    let crack = lp2.run(n, 0.4) * (-t * 14.0).exp();
-                    rumble + crack + sine(t, 42.0 * (1.0 - t * 0.3)) * (-t * 4.0).exp() * 0.9
+            rocket: Bank::new(2, |seed, p| {
+                let mut f = Svf::default();
+                let mut sub = Osc::default();
+                synth_room(0.9, seed, 1.0, 0.3, move |t, n| {
+                    // Ignition pop, then a roaring whoosh that sweeps down.
+                    let pop = sub.sine(90.0 * p) * ad(t, 0.002, 30.0);
+                    let roar = f.run(n, 2500.0 * p * decay(t, 2.5) + 300.0, 2.0).band * ad(t, 0.04, 3.5) * 2.0;
+                    drive(pop + roar, 1.6)
+                })
+            }),
+            rocket_fan: {
+                let mut f = Svf::default();
+                let mut g = Svf::default();
+                let mut sub = Osc::default();
+                synth_room(1.1, 37, 1.1, 0.35, move |t, n| {
+                    let pop = sub.sine(80.0) * ad(t, 0.002, 18.0) * 1.3;
+                    let roar = f.run(n, 2200.0 * decay(t, 2.0) + 300.0, 2.0).band * ad(t, 0.05, 2.5) * 2.0;
+                    let roar2 = g.run(n, 3200.0 * decay(t, 2.4) + 400.0, 2.5).band * ad(t, 0.08, 2.8) * 1.4;
+                    drive(pop + roar + roar2, 1.8)
                 })
             },
-            grenade: synth(0.2, 113, |t, n| sine(t, 110.0) * (-t * 22.0).exp() + n * (-t * 90.0).exp() * 0.6),
-            shock: synth(0.35, 127, |t, n| {
-                let f = 1400.0 * (-t * 8.0).exp() + 180.0;
-                (sine(t, f) * 0.8 + n * 0.25) * (-t * 9.0).exp()
+            grenade: Bank::new(2, |seed, p| {
+                let mut tube = Osc::default();
+                let mut f = Svf::default();
+                synth_room(0.4, seed, 0.8, 0.25, move |t, n| {
+                    // Hollow "bloop" of a grenade tube.
+                    let bloop = tube.sine(150.0 * p * (1.0 + 0.6 * decay(t, 25.0))) * ad(t, 0.003, 16.0);
+                    let puff = f.run(n, 900.0, 1.2).band * decay(t, 30.0);
+                    bloop + puff
+                })
             }),
-            shock_ball: synth(0.45, 131, |t, _| sine(t, 260.0 + (t * 40.0).sin() * 60.0) * (1.0 - t / 0.45)),
-            lightning: synth(0.07, 137, |t, n| {
-                let saw = ((t * 110.0).fract() * 2.0 - 1.0) * 0.7;
-                (saw + n * 0.5) * (1.0 - t / 0.07)
+            shock: Bank::new(3, |seed, p| {
+                let mut fm = Fm::default();
+                let mut f = Svf::default();
+                synth_room(0.6, seed, 0.9, 0.35, move |t, n| {
+                    // Bright FM zap dropping in pitch, with static.
+                    let hz = (1600.0 * decay(t, 9.0) + 160.0) * p;
+                    let zap = fm.run(hz, 1.41, 4.0 * decay(t, 6.0) + 0.5) * decay(t, 7.0);
+                    let fizz = f.run(n, 6000.0, 1.0).high * decay(t, 18.0) * 0.35;
+                    zap + fizz
+                })
             }),
-            transloc: synth(0.16, 139, |t, _| sine(t, 1200.0 + t * 3000.0) * (-t * 14.0).exp()),
-            pickup: synth(0.3, 151, |t, _| {
-                let a = sine(t, 660.0) * (-t * 12.0).exp();
-                let b = if t > 0.07 { sine(t, 990.0) * (-(t - 0.07) * 10.0).exp() } else { 0.0 };
+            shock_ball: {
+                let mut fm = Fm::default();
+                synth_room(0.6, 41, 0.9, 0.3, move |t, _| {
+                    let hz = 220.0 + (t * 38.0).sin() * 50.0 + t * 120.0;
+                    fm.run(hz, 0.5, 2.5) * ad(t, 0.02, 4.0)
+                })
+            },
+            lightning: Bank::new(3, |seed, p| {
+                let mut a = Osc::default();
+                let mut b = Osc::default();
+                let mut f = Svf::default();
+                synth(0.08, seed, move |t, n| {
+                    // Buzzing detuned saws with crackle.
+                    let buzz = a.saw(110.0 * p) + b.saw(116.0 * p) * 0.8;
+                    let crackle = if n > 0.93 { n * 2.0 } else { 0.0 };
+                    let x = f.run(buzz + crackle, 2400.0, 2.0).low;
+                    drive(x, 1.5) * (1.0 - t / 0.08).max(0.0)
+                })
+            }),
+            railgun: {
+                let mut f = Svf::default();
+                let mut fm = Fm::default();
+                let mut ring = Osc::default();
+                let mut sub = Osc::default();
+                synth_room(1.4, 43, 1.3, 0.5, move |t, n| {
+                    // Supersonic crack, an electric FM sweep and a long hum.
+                    let crack = f.run(n, 9000.0 * decay(t, 6.0) + 800.0, 1.4).band * ad(t, 0.001, 10.0) * 1.4;
+                    let sweep = fm.run(2400.0 * decay(t, 4.0) + 120.0, 2.01, 3.0 * decay(t, 3.0)) * decay(t, 3.5) * 0.6;
+                    let hum = ring.sine(880.0) * ad(t, 0.05, 2.2) * 0.12;
+                    let thump = sub.sine(70.0 * (0.5 + 0.5 * decay(t, 15.0))) * ad(t, 0.002, 12.0);
+                    drive(crack + sweep + hum + thump, 1.4)
+                })
+            },
+            transloc: {
+                let mut osc = Osc::default();
+                synth(0.18, 47, move |t, _| osc.sine(900.0 + t * 4000.0) * ad(t, 0.005, 14.0))
+            },
+            teleport: {
+                let mut a = Fm::default();
+                let mut b = Osc::default();
+                synth_room(0.6, 53, 1.0, 0.4, move |t, n| {
+                    let up = a.run(300.0 + t * 2600.0, 1.5, 2.0) * 0.7;
+                    let shimmer = b.sine(1200.0 + t * 4000.0) * 0.3;
+                    (up + shimmer + n * 0.08) * (1.0 - t / 0.6).max(0.0)
+                })
+            },
+            explosion: Bank::new(2, |seed, p| {
+                let mut f = Svf::default();
+                let mut f2 = Svf::default();
+                let mut brown = Brown(0.0);
+                let mut sub = Osc::default();
+                synth_room(1.6, seed, 1.4, 0.45, move |t, n| {
+                    // Crack, a falling low-passed roar and a sub drop.
+                    let crack = f.run(n, 5000.0, 0.8).low * decay(t, 25.0) * 1.2;
+                    let roar = f2.run(brown.run(n), 1600.0 * p * decay(t, 2.2) + 120.0, 1.1).low * ad(t, 0.004, 2.4) * 2.2;
+                    let drop = sub.sine(48.0 * p * (0.6 + 0.4 * decay(t, 4.0))) * ad(t, 0.003, 3.0) * 1.2;
+                    drive(crack + roar + drop, 2.4)
+                })
+            }),
+            combo: {
+                let mut f = Svf::default();
+                let mut fm = Fm::default();
+                let mut brown = Brown(0.0);
+                synth_room(1.6, 59, 1.5, 0.5, move |t, n| {
+                    let roar = f.run(brown.run(n), 1200.0 * decay(t, 2.0) + 100.0, 1.2).low * ad(t, 0.004, 2.2) * 2.0;
+                    let zap = fm.run(600.0 * decay(t, 3.0) + 80.0, 1.41, 5.0) * ad(t, 0.002, 3.0) * 0.7;
+                    drive(roar + zap, 2.0)
+                })
+            },
+            step: Bank::new(4, |seed, p| {
+                let mut f = Svf::default();
+                let mut sub = Osc::default();
+                synth(0.12, seed, move |t, n| {
+                    // Boot on stone: a soft thud and a gritty scuff.
+                    let scuff = f.run(n, 1400.0 * p, 1.4).band * decay(t, 45.0);
+                    let thud = sub.sine(85.0 * p) * decay(t, 50.0) * 0.6;
+                    scuff + thud
+                })
+            }),
+            land: {
+                let mut f = Svf::default();
+                let mut sub = Osc::default();
+                synth(0.3, 61, move |t, n| {
+                    let thud = sub.sine(60.0 * (0.6 + 0.4 * decay(t, 20.0))) * ad(t, 0.003, 18.0);
+                    let grit = f.run(n, 900.0, 1.0).low * decay(t, 25.0) * 0.8;
+                    drive(thud + grit, 1.4)
+                })
+            },
+            jump: {
+                let mut f = Svf::default();
+                synth(0.1, 67, move |t, n| f.run(n, 700.0, 1.2).band * ad(t, 0.01, 30.0))
+            },
+            hit: {
+                let mut osc = Osc::default();
+                synth(0.08, 71, move |t, _| osc.square(1500.0) * 0.4 * decay(t, 60.0))
+            },
+            headshot: synth(0.5, 79, |t, _| {
+                // Bell "ding": inharmonic partials with long decay.
+                let s = |hz: f32| (t * hz * TAU).sin();
+                (s(2300.0) + 0.5 * s(2300.0 * 2.76) + 0.25 * s(2300.0 * 5.4)) * decay(t, 9.0)
+            }),
+            kill: synth(0.3, 83, |t, _| {
+                let s = |hz: f32| (t * hz * TAU).sin();
+                let a = s(784.0) * decay(t, 25.0);
+                let b = if t > 0.07 { s(1175.0) * decay(t - 0.07, 14.0) } else { 0.0 };
                 a + b
             }),
-            teleport: synth(0.45, 149, |t, n| {
-                (sine(t, 400.0 + t * 2400.0) * 0.7 + sine(t, 800.0 + t * 3600.0) * 0.4 + n * 0.1) * (1.0 - t / 0.45)
+            dry: synth(0.04, 89, |t, n| n * decay(t, 300.0) + clank(t, 2600.0, 120.0) * 0.5),
+            reload: synth(0.5, 97, |t, n| click_at(t, 0.0, n, 1800.0) + click_at(t, 0.3, n, 1400.0) * 1.2),
+            scope: synth(0.06, 101, |t, n| n * decay(t, 150.0) * 0.4 + (t * 1800.0 * TAU).sin() * decay(t, 90.0)),
+            hurt: Bank::new(3, |seed, p| {
+                let mut f = Svf::default();
+                let mut osc = Osc::default();
+                synth(0.22, seed, move |t, n| {
+                    // Grunt: a buzzy voice through a vowel-ish formant.
+                    let voice = osc.saw(130.0 * p * (1.0 - t * 0.8)) + n * 0.2;
+                    f.run(voice, 650.0 * p, 4.0).band * ad(t, 0.01, 14.0)
+                })
             }),
+            pickup_weapon: synth(0.4, 103, |t, n| {
+                // Rack the gun: two metallic clacks.
+                click_at(t, 0.0, n, 1500.0) + click_at(t, 0.13, n, 1100.0) * 1.3
+            }),
+            pickup_health: synth(0.35, 107, |t, _| {
+                let s = |hz: f32| (t * hz * TAU).sin();
+                let note = |t0: f32, hz: f32| if t >= t0 { s(hz) * decay(t - t0, 12.0) } else { 0.0 };
+                note(0.0, 523.0) + note(0.07, 659.0) + note(0.14, 784.0)
+            }),
+            pickup_mega: {
+                let mut fm = Fm::default();
+                synth_room(0.9, 109, 1.2, 0.4, move |t, _| {
+                    let hz = 262.0 * (1.0 + (t * 4.0).min(1.0));
+                    fm.run(hz, 2.0, 1.5) * ad(t, 0.02, 3.5)
+                })
+            },
         }
+    }
+
+    /// The sound of `w` firing (primary or right-click).
+    pub fn fire(&self, w: WeaponKind, alt: bool) -> &Sound {
+        match (w, alt) {
+            (WeaponKind::Hammer, _) => self.hammer.get(),
+            (WeaponKind::Machinegun, _) => self.machinegun.get(),
+            (WeaponKind::Shotgun, _) => self.shotgun.get(),
+            (WeaponKind::Flak, false) => self.flak.get(),
+            (WeaponKind::Flak, true) => &self.flak_shell,
+            (WeaponKind::Rocket, false) => self.rocket.get(),
+            (WeaponKind::Rocket, true) => &self.rocket_fan,
+            (WeaponKind::Grenade, _) => self.grenade.get(),
+            (WeaponKind::Shock, false) => self.shock.get(),
+            (WeaponKind::Shock, true) => &self.shock_ball,
+            (WeaponKind::Lightning, _) => self.lightning.get(),
+            (WeaponKind::Railgun, _) => &self.railgun,
+            (WeaponKind::Translocator, _) => &self.transloc,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sounds_are_finite_and_normalized() {
+        let s = Sounds::new();
+        for w in WeaponKind::ALL {
+            for alt in [false, true] {
+                let snd = s.fire(w, alt);
+                assert!(snd.samples().iter().all(|x| x.is_finite()), "{w:?}");
+                let peak = snd.samples().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(peak > 0.5 && peak <= 0.91, "{w:?} peak {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn banks_rotate() {
+        let s = Sounds::new();
+        let a = s.machinegun.get().samples().as_ptr();
+        let b = s.machinegun.get().samples().as_ptr();
+        assert_ne!(a, b);
     }
 }

@@ -66,6 +66,8 @@ pub struct HudView<'a> {
     pub mag: u16,
     pub reserve: u16,
     pub reloading: bool,
+    /// Every weapon's state, for the inventory row and the hammer meter.
+    pub inventory: &'a crate::shared::weapons::WeaponState,
     pub zoom: u8,
     pub spread_px: f32,
     pub speed_ups: f32,
@@ -108,18 +110,20 @@ fn with_alpha(c: [f32; 3], a: f32) -> Color {
 fn obituary(e: &KillFeedEntry) -> &'static str {
     let pick = (e.killer.len() + e.victim.len() + e.tricks as usize) % 2;
     match (e.weapon, pick) {
-        (WeaponKind::Rifle, 0) => "was perforated by",
-        (WeaponKind::Rifle, _) => "ate a burst from",
-        (WeaponKind::Pistol, 0) => "was capped by",
-        (WeaponKind::Pistol, _) => "caught a slug from",
-        (WeaponKind::Sniper, 0) => "was skewered by",
-        (WeaponKind::Sniper, _) => "got railed by",
-        (WeaponKind::Knife, 0) => "was carved up by",
-        (WeaponKind::Knife, _) => "was sliced open by",
+        (WeaponKind::Hammer, 0) => "was pulped by",
+        (WeaponKind::Hammer, _) => "got hammered by",
+        (WeaponKind::Machinegun, 0) => "was perforated by",
+        (WeaponKind::Machinegun, _) => "was riddled by",
+        (WeaponKind::Shotgun, 0) => "ate both barrels of",
+        (WeaponKind::Shotgun, _) => "was turned to mince by",
+        (WeaponKind::Flak, 0) => "was shredded by",
+        (WeaponKind::Flak, _) => "caught hot flak from",
+        (WeaponKind::Railgun, 0) => "was railed by",
+        (WeaponKind::Railgun, _) => "was skewered by",
         (WeaponKind::Rocket, 0) => "was blown up by",
         (WeaponKind::Rocket, _) => "ate a rocket from",
         (WeaponKind::Grenade, 0) => "tripped on a grenade from",
-        (WeaponKind::Grenade, _) => "was shredded by",
+        (WeaponKind::Grenade, _) => "rode a grenade from",
         (WeaponKind::Shock, 0) => "was shocked by",
         (WeaponKind::Shock, _) => "got zapped by",
         (WeaponKind::Lightning, 0) => "was electrocuted by",
@@ -176,7 +180,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     // ---- scope or crosshair ----
-    if v.alive && v.zoom > 0 && v.weapon == WeaponKind::Sniper {
+    if v.alive && v.zoom > 0 && v.weapon == WeaponKind::Railgun {
         let r = h * 0.46;
         let black = [0.0, 0.0, 0.0, 1.0];
         ui.rect(0.0, 0.0, w, cy - r, black);
@@ -263,6 +267,34 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
             if def.reserve > 0 {
                 ui.text_shadow(ax + 100.0 * s, by + 30.0 * s, 16.0 * s, [0.75, 0.6, 0.4, 1.0], &format!("/{}", v.reserve));
             }
+        }
+        // Quake-style inventory: a box per weapon, lit if owned.
+        let inv = v.inventory;
+        let slot_w = 22.0 * s;
+        let ix = cx + 190.0 * s;
+        for (k, wk) in crate::shared::weapons::WeaponKind::ALL.iter().enumerate() {
+            let x = ix + k as f32 * (slot_w + 3.0 * s);
+            let owned = inv.owns(*wk);
+            let empty = wk.def().mag > 0 && inv.mags[wk.index()] == 0;
+            let current = *wk == v.weapon;
+            let bg = if current { [0.55, 0.38, 0.16, 1.0] } else { [0.1, 0.07, 0.05, 0.9] };
+            ui.rect(x, by + 14.0 * s, slot_w, 26.0 * s, bg);
+            ui.rect_outline(x, by + 14.0 * s, slot_w, 26.0 * s, 1.0 * s, [0.45, 0.33, 0.2, 1.0]);
+            let col = if !owned { [0.3, 0.24, 0.18, 0.8] } else if empty { LOW } else { AMBER };
+            let label = if *wk == crate::shared::weapons::WeaponKind::Translocator { "0".to_string() } else { wk.slot().to_string() };
+            ui.text_centered(x + slot_w * 0.5, by + 19.0 * s, 10.0 * s, col, &label);
+            if owned && wk.def().mag > 0 {
+                let frac = inv.mags[wk.index()] as f32 / wk.def().mag as f32;
+                ui.rect(x + 2.0 * s, by + 34.0 * s, (slot_w - 4.0 * s) * frac.min(1.0), 3.0 * s, col);
+            }
+        }
+        // Impact hammer charge meter under the crosshair.
+        if v.weapon == crate::shared::weapons::WeaponKind::Hammer && inv.charge > 0.0 {
+            let frac = inv.charge / crate::shared::weapons::HAMMER_CHARGE;
+            let (mw, mh) = (80.0 * s, 6.0 * s);
+            ui.rect(cx - mw * 0.5, cy + 30.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.6]);
+            let col = if frac >= 1.0 { [1.0, 0.3, 0.15, 0.95] } else { AMBER };
+            ui.rect(cx - mw * 0.5, cy + 30.0 * s, mw * frac, mh, col);
         }
         if v.mode.is_team() && v.my_team != Team::None {
             let c = v.my_team.color();

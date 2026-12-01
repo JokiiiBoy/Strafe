@@ -322,7 +322,7 @@ mod tests {
             bot: false,
             pos: Vec3::ZERO,
             vel: Vec3::ZERO,
-            weapon: WeaponKind::Rifle,
+            weapon: WeaponKind::Machinegun,
         };
         p.emit("join", |lua| Ok(MultiValue::from_vec(vec![Value::Table(player_table(lua, &pv)?)])));
         let r = p.emit("chat", |lua| {

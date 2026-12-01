@@ -17,7 +17,9 @@ use crate::shared::protocol::{
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::projectile::{advance, translocate_destination, Detonation, ProjState};
 use crate::shared::protocol::NetProjectile;
-use crate::shared::weapons::{AltMode, Explosion, FireMode, ProjectileKind, Shot, WeaponKind, WeaponState, SHOCK_COMBO};
+use crate::shared::weapons::{
+    spread_dirs, AltMode, Explosion, FireMode, ProjectileKind, Shot, WeaponKind, WeaponState, HAMMER_DAMAGE, HAMMER_PUSH, SHOCK_COMBO,
+};
 use crate::shared::{MAX_PLAYERS, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, TICK_RATE};
 use bots::Bot;
 pub use config::{Loadout, ServerConfig};
@@ -376,8 +378,8 @@ impl Server {
                 Action::StripWeapons(id) => {
                     if let Some(i) = find(self, id) {
                         let ws = &mut self.players[i].state.weapon;
-                        ws.owned = 1 << WeaponKind::Knife.index();
-                        ws.current = WeaponKind::Knife;
+                        ws.owned = 1 << WeaponKind::Hammer.index();
+                        ws.current = WeaponKind::Hammer;
                         ws.zoom = 0;
                         ws.reload = 0.0;
                     }
@@ -1221,20 +1223,131 @@ impl Server {
     fn fire(&mut self, shooter: usize, shot: Shot, view_tick: f32) {
         let def = shot.weapon.def();
         let shooter_id = self.players[shooter].id;
-        let shooter_team = self.players[shooter].team;
         if shot.alt {
             match def.alt {
-                AltMode::Projectile(kind, _) => self.launch(shooter, &shot, kind),
+                AltMode::Projectiles { kind, count, spread, fan, .. } => self.launch(shooter, &shot, kind, count, spread, fan),
                 AltMode::Recall => self.projectiles.retain(|p| !(p.s.kind == ProjectileKind::TransDisc && p.owner == shooter_id)),
                 _ => {}
             }
             return;
         }
         match def.fire {
-            FireMode::Projectile(kind) => return self.launch(shooter, &shot, kind),
-            FireMode::Translocate => return self.translocate(shooter, &shot),
-            FireMode::Hitscan => {}
+            FireMode::Projectiles { kind, count, spread, fan } => self.launch(shooter, &shot, kind, count, spread, fan),
+            FireMode::Translocate => self.translocate(shooter, &shot),
+            FireMode::Melee => self.smash(shooter, &shot, view_tick),
+            FireMode::Pellets { count, spread } => self.pellets(shooter, &shot, count, spread, view_tick),
+            FireMode::Hitscan => self.hitscan(shooter, shot, view_tick),
         }
+    }
+
+    /// Enemies (alive, not on the shooter's team) along a ray, nearest first:
+    /// (distance, headshot, id).
+    fn ray_hits(&self, shooter: usize, origin: Vec3, dir: Vec3, max: f32, positions: &[HistoryEntry]) -> Vec<(f32, bool, u8)> {
+        let shooter_id = self.players[shooter].id;
+        let team = self.players[shooter].team;
+        let friendly = |id: u8| team != Team::None && self.players.iter().any(|p| p.id == id && p.team == team);
+        let mut hits: Vec<(f32, bool, u8)> = positions
+            .iter()
+            .filter(|(id, _, _, alive)| *id != shooter_id && *alive && !friendly(*id))
+            .filter_map(|&(id, pos, ducked, _)| ray_player(origin, dir, pos, ducked).filter(|(d, _)| *d < max).map(|(d, hs)| (d, hs, id)))
+            .collect();
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        hits
+    }
+
+    /// Deal weapon damage (through plugins) and handle the kill. Returns
+    /// true if the victim died.
+    #[allow(clippy::too_many_arguments)]
+    fn damage_player(&mut self, shooter: usize, v: usize, damage: f32, weapon: WeaponKind, headshot: bool, dist: f32, scoped: bool, extra: u16) -> bool {
+        if !self.players[v].state.alive || self.players[v].protected > 0.0 {
+            return false;
+        }
+        let (shooter_id, victim_id) = (self.players[shooter].id, self.players[v].id);
+        let damage = self.plugin_damage(shooter_id, victim_id, damage.round() as i32, weapon);
+        if damage <= 0 {
+            return false;
+        }
+        self.players[v].state.health -= damage;
+        self.push_event(GameEvent::Hit { shooter: shooter_id, victim: victim_id, damage: damage as u16, headshot });
+        if self.players[v].state.health <= 0 {
+            self.kill(shooter, v, weapon, scoped, headshot, dist, extra);
+            return true;
+        }
+        false
+    }
+
+    fn push_player(&mut self, v: usize, vel: Vec3) {
+        let mv = &mut self.players[v].state.mv;
+        mv.vel += vel;
+        if vel.y > 0.5 {
+            mv.on_ground = false;
+        }
+    }
+
+    /// Impact hammer: a short-range smash whose damage and knockback grow
+    /// with charge. (Smashing the world is the hammer jump, done in the
+    /// shared player simulation.)
+    fn smash(&mut self, shooter: usize, shot: &Shot, view_tick: f32) {
+        let def = shot.weapon.def();
+        let lerp = |r: (f32, f32)| r.0 + (r.1 - r.0) * shot.power;
+        let tr = self.map.world.trace_ray(shot.origin, shot.origin + shot.dir * def.range);
+        let wall = if tr.hit() { tr.fraction * def.range } else { def.range };
+        let positions = self.rewind(view_tick);
+        let hit = self.ray_hits(shooter, shot.origin, shot.dir, wall, &positions).first().copied();
+        let stop = hit.map_or(wall, |h| h.0);
+        let impacts = if hit.is_none() && tr.hit() { vec![(shot.origin + shot.dir * wall, tr.normal)] } else { Vec::new() };
+        self.push_event(GameEvent::Shot {
+            shooter: self.players[shooter].id,
+            weapon: shot.weapon,
+            from: shot.origin,
+            to: shot.origin + shot.dir * stop,
+            impacts,
+        });
+        let Some((dist, _, victim)) = hit else { return };
+        let Some(v) = self.players.iter().position(|p| p.id == victim) else { return };
+        self.push_player(v, (shot.dir + Vec3::Y * 0.35).normalize() * lerp(HAMMER_PUSH));
+        self.damage_player(shooter, v, lerp(HAMMER_DAMAGE), shot.weapon, false, dist, false, 0);
+    }
+
+    /// Shotgun: every pellet is its own hitscan ray; damage adds up per victim.
+    fn pellets(&mut self, shooter: usize, shot: &Shot, count: u8, spread: f32, view_tick: f32) {
+        let def = shot.weapon.def();
+        let positions = self.rewind(view_tick);
+        let mut ends = Vec::with_capacity(count as usize);
+        let mut impacts = Vec::new();
+        // victim -> (damage, pellets, nearest distance)
+        let mut tally: Vec<(u8, f32, u32, f32)> = Vec::new();
+        for dir in spread_dirs(shot.dir, count, spread, false, shot.seed) {
+            let path = trace_bullet(&self.map.world, shot.origin, dir, def);
+            let hit = self.ray_hits(shooter, shot.origin, dir, path.stop, &positions).first().copied();
+            let stop = hit.map_or(path.stop, |h| h.0);
+            ends.push(shot.origin + dir * stop);
+            match hit {
+                Some((d, _, id)) => {
+                    let dmg = def.damage * def.falloff.powf(d / 10.0);
+                    match tally.iter_mut().find(|t| t.0 == id) {
+                        Some(t) => {
+                            t.1 += dmg;
+                            t.2 += 1;
+                        }
+                        None => tally.push((id, dmg, 1, d)),
+                    }
+                }
+                None => impacts.extend(path.impacts.first().copied().filter(|_| path.stop < def.range)),
+            }
+        }
+        self.push_event(GameEvent::Pellets { shooter: self.players[shooter].id, weapon: shot.weapon, from: shot.origin, ends, impacts });
+        for (id, damage, n, dist) in tally {
+            let Some(v) = self.players.iter().position(|p| p.id == id) else { continue };
+            // A point-blank blast shoves people around.
+            self.push_player(v, (shot.dir + Vec3::Y * 0.2).normalize() * (0.45 * n as f32));
+            self.damage_player(shooter, v, damage, shot.weapon, false, dist, false, 0);
+        }
+    }
+
+    fn hitscan(&mut self, shooter: usize, shot: Shot, view_tick: f32) {
+        let def = shot.weapon.def();
+        let shooter_id = self.players[shooter].id;
         let path = trace_bullet(&self.map.world, shot.origin, shot.dir, def);
 
         // Shock combo: the beam detonates a shock ball it passes through.
@@ -1268,17 +1381,7 @@ impl Server {
         }
 
         let positions = self.rewind(view_tick);
-        let friendly = |id: u8| -> bool {
-            shooter_team != Team::None && self.players.iter().any(|p| p.id == id && p.team == shooter_team)
-        };
-        let mut hits: Vec<(f32, bool, u8)> = positions
-            .iter()
-            .filter(|(id, _, _, alive)| *id != shooter_id && *alive && !friendly(*id))
-            .filter_map(|&(id, pos, ducked, _)| {
-                ray_player(shot.origin, shot.dir, pos, ducked).filter(|(d, _)| *d < path.stop).map(|(d, hs)| (d, hs, id))
-            })
-            .collect();
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut hits = self.ray_hits(shooter, shot.origin, shot.dir, path.stop, &positions);
         if !def.penetrates_players {
             hits.truncate(1);
         }
@@ -1286,56 +1389,52 @@ impl Server {
         let stop_dist = if def.penetrates_players { path.stop } else { hits.first().map_or(path.stop, |h| h.0) };
         let impacts: Vec<(Vec3, Vec3)> =
             path.impacts.iter().copied().filter(|(p, _)| p.distance(shot.origin) <= stop_dist + 0.01).collect();
-        if shot.weapon != WeaponKind::Knife || !hits.is_empty() || !impacts.is_empty() {
-            self.push_event(GameEvent::Shot {
-                shooter: shooter_id,
-                weapon: shot.weapon,
-                from: shot.origin,
-                to: shot.origin + shot.dir * stop_dist,
-                impacts,
-            });
-        }
+        self.push_event(GameEvent::Shot {
+            shooter: shooter_id,
+            weapon: shot.weapon,
+            from: shot.origin,
+            to: shot.origin + shot.dir * stop_dist,
+            impacts,
+        });
 
         let mut kills_this_shot = 0;
         for (dist, headshot, victim_id) in hits {
             let Some(v) = self.players.iter().position(|p| p.id == victim_id) else { continue };
-            if !self.players[v].state.alive || self.players[v].protected > 0.0 {
-                continue;
-            }
             let (wall_mult, walls) = path.at(dist);
             let mult = if headshot { def.headshot_mult } else { 1.0 };
-            let damage = (def.damage * mult * def.falloff.powf(dist / 10.0) * wall_mult).round() as i32;
-            let damage = self.plugin_damage(shooter_id, victim_id, damage, shot.weapon);
-            if damage <= 0 {
-                continue;
+            let damage = def.damage * mult * def.falloff.powf(dist / 10.0) * wall_mult;
+            let mut extra = 0;
+            if kills_this_shot >= 1 {
+                extra |= tricks::COLLATERAL;
             }
-            self.players[v].state.health -= damage;
-            self.push_event(GameEvent::Hit { shooter: shooter_id, victim: victim_id, damage: damage as u16, headshot });
-            if self.players[v].state.health <= 0 {
+            if walls > 0 {
+                extra |= tricks::WALLBANG;
+            }
+            if self.damage_player(shooter, v, damage, shot.weapon, headshot, dist, shot.scoped, extra) {
                 kills_this_shot += 1;
-                let mut extra = 0;
-                if kills_this_shot >= 2 {
-                    extra |= tricks::COLLATERAL;
-                }
-                if walls > 0 {
-                    extra |= tricks::WALLBANG;
-                }
-                self.kill(shooter, v, shot.weapon, shot.scoped, headshot, dist, extra);
             }
         }
     }
 
+
     // ------------------------------------------------------------ projectiles
 
-    fn launch(&mut self, shooter: usize, shot: &Shot, kind: ProjectileKind) {
+    /// Launch one or more projectiles (rocket fans and flak use several).
+    fn launch(&mut self, shooter: usize, shot: &Shot, kind: ProjectileKind, count: u8, spread: f32, fan: bool) {
+        self.push_event(GameEvent::Launch { shooter: self.players[shooter].id, weapon: shot.weapon, alt: shot.alt });
+        for dir in spread_dirs(shot.dir, count, spread, fan, shot.seed) {
+            self.spawn_projectile(shooter, shot.origin, dir, kind);
+        }
+    }
+
+    fn spawn_projectile(&mut self, shooter: usize, origin: Vec3, dir: Vec3, kind: ProjectileKind) {
         let owner = self.players[shooter].id;
         if kind == ProjectileKind::TransDisc {
             self.projectiles.retain(|q| !(q.s.kind == ProjectileKind::TransDisc && q.owner == owner));
         }
         let id = self.next_projectile;
         self.next_projectile = self.next_projectile.wrapping_add(1).max(1);
-        let mut p = Projectile { id, owner, team: self.players[shooter].team, s: ProjState::launch(kind, shot.origin, shot.dir) };
-        self.push_event(GameEvent::Launch { shooter: owner, weapon: shot.weapon, alt: shot.alt });
+        let mut p = Projectile { id, owner, team: self.players[shooter].team, s: ProjState::launch(kind, origin, dir) };
         // Fast-forward by half the shooter's round trip so the server copy is
         // where their client (which shows it instantly) already draws it.
         let catch_up = ((self.players[shooter].ping as f32 * 0.5 / 1000.0) / TICK_DT).round().min(8.0) as usize;
@@ -1352,7 +1451,7 @@ impl Server {
     fn translocate(&mut self, i: usize, shot: &Shot) {
         let owner = self.players[i].id;
         let Some(d) = self.projectiles.iter().position(|p| p.s.kind == ProjectileKind::TransDisc && p.owner == owner) else {
-            self.launch(i, shot, ProjectileKind::TransDisc);
+            self.launch(i, shot, ProjectileKind::TransDisc, 1, 0.0, false);
             return;
         };
         let disc = self.projectiles[d].s.pos;
@@ -1399,12 +1498,27 @@ impl Server {
     }
 
     fn detonate(&mut self, p: Projectile, det: Detonation) {
-        let weapon = match p.s.kind {
-            ProjectileKind::Rocket => WeaponKind::Rocket,
-            ProjectileKind::Grenade => WeaponKind::Grenade,
-            ProjectileKind::ShockBall => WeaponKind::Shock,
-            ProjectileKind::TransDisc => return,
-        };
+        let weapon = p.s.kind.weapon();
+        let touch = p.s.kind.touch_damage();
+        if touch > 0.0 {
+            // Flak chunks: damage and a shove on contact, no splash.
+            let Some(victim) = det.direct else { return };
+            let Some(v) = self.players.iter().position(|q| q.id == victim) else { return };
+            self.push_player(v, p.s.vel.normalize_or_zero() * 0.9 + Vec3::Y * 0.3);
+            match self.players.iter().position(|q| q.id == p.owner) {
+                Some(k) => {
+                    let dist = self.players[k].state.mv.pos.distance(det.pos);
+                    self.damage_player(k, v, touch, weapon, false, dist, false, 0);
+                }
+                None => {
+                    self.players[v].state.health -= touch as i32;
+                    if self.players[v].state.health <= 0 {
+                        self.world_death(v, "flak");
+                    }
+                }
+            }
+            return;
+        }
         if let Some(ex) = p.s.kind.explosion() {
             self.explode(p.owner, weapon, det.pos, ex, false, det.direct);
         }
@@ -1507,11 +1621,11 @@ impl Server {
         {
             let killer = &self.players[k];
             let victim = &self.players[v];
-            if headshot && weapon != WeaponKind::Knife {
+            if headshot {
                 flags |= tricks::HEADSHOT;
             }
-            if weapon == WeaponKind::Sniper {
-                if !scoped {
+            if weapon == WeaponKind::Railgun {
+                if !scoped && dist > 12.0 {
                     flags |= tricks::NOSCOPE;
                 } else if killer.scoped_time < 0.4 {
                     flags |= tricks::QUICKSCOPE;
@@ -1533,8 +1647,8 @@ impl Server {
             if !victim.state.mv.on_ground {
                 flags |= tricks::MIDAIR;
             }
-            if weapon == WeaponKind::Knife {
-                flags |= tricks::KNIFE;
+            if weapon == WeaponKind::Hammer {
+                flags |= tricks::SMASH;
             }
         }
         let score = 100 + tricks::bonus(flags);

@@ -50,7 +50,7 @@ A **player** is a table: `id, name, team ("red"/"blue"/"none"), score, kills, de
 | `strafe.add_score(id, points)` | |
 | `strafe.kill(id)` | |
 | `strafe.teleport(id, x, y, z)` / `strafe.set_velocity(id, x, y, z)` | |
-| `strafe.give_weapon(id, name [, ammo])` / `strafe.set_weapon(id, name)` / `strafe.strip_weapons(id)` | names like `"AK-47"`, `"Rocket Launcher"`, `"rocket"`, `"shock"` |
+| `strafe.give_weapon(id, name [, ammo])` / `strafe.set_weapon(id, name)` / `strafe.strip_weapons(id)` | names like `"Railgun"`, `"Flak Cannon"`, `"rocket"`, `"shotgun"`, `"hammer"` |
 | `strafe.kick(id [, reason])` | |
 | `strafe.set(key, value)` | any `server.cfg` setting, e.g. `strafe.set("gravity", "8")` |
 | `strafe.command(line)` | run an admin console command |

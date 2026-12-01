@@ -172,11 +172,11 @@ fn bone(pos: Vec3, rot: Quat) -> Bone {
 fn weapon_bone(pose: &PlayerPose, m: &PlayerModel, torso: Bone) -> Bone {
     let shoulder_mid = torso.pos + torso.rot * Vec3::new(0.0, body::SHOULDER_Y - 0.06, 0.0);
     let reach = match pose.weapon {
-        WeaponKind::Pistol => -0.42,
-        WeaponKind::Knife => -0.32,
+        WeaponKind::Hammer => -0.3,
+        WeaponKind::Translocator => -0.38,
         _ => -0.2,
     };
-    let side = if pose.weapon == WeaponKind::Pistol { 0.04 } else { 0.1 };
+    let side = if pose.weapon == WeaponKind::Translocator { 0.04 } else { 0.1 };
     let lowered = (m.switch_t / 0.35).clamp(0.0, 1.0) * 0.9;
     let reload = (m.reload_t * std::f32::consts::PI * 2.0).sin().abs() * pose.reloading as u8 as f32;
     let pitch = pose.pitch - lowered - reload * 0.35;
@@ -234,7 +234,7 @@ fn rig(pose: &PlayerPose, m: &PlayerModel, gun: &WeaponModel, dead: f32) -> [Bon
     let to_model = |p: Vec3| gun_b.pos + gun_b.rot * p;
     let grip = to_model(Vec3::new(0.0, -0.04, 0.0));
     let mag_world = to_model(gun.mag_pos);
-    let support = match (gun.support, pose.reloading && pose.weapon != WeaponKind::Knife) {
+    let support = match (gun.support, pose.reloading && pose.weapon != WeaponKind::Hammer) {
         (_, true) => {
             // Left hand goes to the magazine and down, as if swapping it.
             let t = (m.reload_t * std::f32::consts::PI * 2.0).sin().max(0.0);
@@ -297,8 +297,12 @@ pub struct VmAnim {
     pub air: f32,
     /// 1 = just swung the knife.
     pub slash: f32,
-    /// 1 = just fired the AWP (bolt cycle).
+    /// 1 = just fired the shotgun or railgun (kick and recover).
     pub bolt: f32,
+    /// Impact hammer charge, 0..1.
+    pub charge: f32,
+    /// Time, for the charge rattle.
+    pub time: f32,
     /// 0..1 inspect progress.
     pub inspect: f32,
     /// 1 = just landed.
@@ -308,10 +312,11 @@ pub struct VmAnim {
 /// Where the gun's grip sits in camera space when idle.
 fn vm_base(w: WeaponKind) -> Vec3 {
     match w {
-        WeaponKind::Rifle => Vec3::new(0.16, -0.2, -0.44),
-        WeaponKind::Sniper => Vec3::new(0.16, -0.21, -0.42),
-        WeaponKind::Pistol => Vec3::new(0.12, -0.17, -0.42),
-        WeaponKind::Knife => Vec3::new(0.16, -0.2, -0.36),
+        WeaponKind::Hammer => Vec3::new(0.17, -0.22, -0.38),
+        WeaponKind::Machinegun => Vec3::new(0.16, -0.21, -0.42),
+        WeaponKind::Shotgun => Vec3::new(0.15, -0.2, -0.4),
+        WeaponKind::Flak => Vec3::new(0.17, -0.25, -0.42),
+        WeaponKind::Railgun => Vec3::new(0.16, -0.21, -0.4),
         WeaponKind::Rocket => Vec3::new(0.17, -0.24, -0.4),
         WeaponKind::Grenade => Vec3::new(0.17, -0.24, -0.5),
         WeaponKind::Shock => Vec3::new(0.16, -0.21, -0.42),
@@ -395,7 +400,7 @@ impl Visuals {
             r.visible = false;
             ctx.world.spawn((Transform::IDENTITY, r))
         };
-        let rifle = weapons[&WeaponKind::Rifle].body;
+        let rifle = weapons[&WeaponKind::Machinegun].body;
         let vm = Viewmodel {
             gun: hidden(ctx, rifle, mats.gun),
             mag: hidden(ctx, rifle, mats.gun),
@@ -560,7 +565,7 @@ impl Visuals {
         }
         let h = self.character(ctx, outfit);
         let meshes = [h.pelvis, h.torso, h.head, h.upper_arm, h.upper_arm, h.forearm, h.forearm, h.thigh, h.thigh, h.shin, h.shin];
-        let rifle = self.weapons[&WeaponKind::Rifle].body;
+        let rifle = self.weapons[&WeaponKind::Machinegun].body;
         let mut parts = [Entity::DANGLING; PARTS];
         for (i, mesh) in meshes.into_iter().enumerate() {
             parts[i] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(mesh, self.mats.body)));
@@ -578,7 +583,7 @@ impl Visuals {
                 kick: 0.0,
                 reload_t: 0.0,
                 switch_t: 0.0,
-                last_weapon: WeaponKind::Rifle,
+                last_weapon: WeaponKind::Machinegun,
                 land_t: 0.0,
                 was_on_ground: true,
                 breathe: id as f32,
@@ -595,7 +600,7 @@ impl Visuals {
         if let Some(m) = self.players.get_mut(&id) {
             m.kick = 1.0;
         }
-        if matches!(pose.weapon, WeaponKind::Rifle | WeaponKind::Pistol | WeaponKind::Sniper) {
+        if matches!(pose.weapon, WeaponKind::Machinegun | WeaponKind::Shotgun) {
             if let Some((pos, rot)) = self.remote_gun(id, pose) {
                 let w = &self.weapons[&pose.weapon].model;
                 let at = pos + rot * w.eject;
@@ -742,10 +747,13 @@ impl Visuals {
         pos.y -= 0.04 * reload + 0.28 * a.deploy;
         pos.x -= 0.05 * reload;
         pos += Vec3::new(-0.08, 0.06, -0.2) * inspect;
-        pos += Vec3::new(-0.14, 0.04, -0.1) * slash;
-        let rot = Quat::from_rotation_y(-0.03 + 0.65 * inspect + 1.1 * slash)
-            * Quat::from_rotation_x(0.12 * a.kick + 0.15 * reload + 0.2 * bolt - 0.6 * a.deploy)
-            * Quat::from_rotation_z(0.45 * reload + 0.5 * inspect - 0.8 * slash + 0.35 * bolt);
+        // Hammer: pull back and rattle while charging, punch forward on release.
+        let rattle = (a.time * 70.0).sin() * 0.004 * a.charge;
+        pos += Vec3::new(rattle, -0.02 * a.charge + rattle, 0.09 * a.charge);
+        pos += Vec3::new(-0.02, 0.02, -0.2) * slash;
+        let rot = Quat::from_rotation_y(-0.03 + 0.65 * inspect)
+            * Quat::from_rotation_x(0.12 * a.kick + 0.15 * reload + 0.25 * bolt - 0.6 * a.deploy + 0.08 * a.charge)
+            * Quat::from_rotation_z(0.45 * reload + 0.5 * inspect + 0.15 * bolt);
         (pos, rot)
     }
 
@@ -809,7 +817,7 @@ impl Visuals {
 
     /// Shell ejected by the local player's gun.
     pub fn local_shell(&mut self, ctx: &mut Context, eye: Vec3, cam: Quat, weapon: WeaponKind) {
-        if !matches!(weapon, WeaponKind::Rifle | WeaponKind::Pistol | WeaponKind::Sniper) {
+        if !matches!(weapon, WeaponKind::Machinegun | WeaponKind::Shotgun) {
             return;
         }
         let (gpos, grot) = Self::vm_gun(weapon, &VmAnim::default());
@@ -861,6 +869,13 @@ impl Visuals {
                     Material::color(color[0], color[1], color[2]).with_emissive(0.6),
                     Some(PointLight { color: Vec3::from(color), intensity: 3.0, range: 3.0 }),
                 ),
+                // Lots of these fly at once: glowing, but no light of their own.
+                ProjectileKind::FlakChunk => (self.meshes.cube, Material::color(1.0, 0.62, 0.2).unlit(), None),
+                ProjectileKind::FlakShell => (
+                    self.meshes.sphere,
+                    Material::color(0.45, 0.33, 0.2).with_emissive(0.3),
+                    Some(PointLight { color: Vec3::new(1.0, 0.55, 0.2), intensity: 5.0, range: 4.0 }),
+                ),
             };
             let entity = self.projectiles.entry(id).or_insert_with(|| {
                 let e = ctx.world.spawn((Transform::from_translation(pos), MeshRenderer::new(mesh, material).without_shadows()));
@@ -881,6 +896,12 @@ impl Visuals {
                 ProjectileKind::TransDisc => Transform::from_translation(pos)
                     .with_rotation(Quat::from_rotation_y(time * 6.0))
                     .with_scale(Vec3::new(0.3, 0.05, 0.3)),
+                ProjectileKind::FlakChunk => Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, dir) * Quat::from_rotation_z(id as f32))
+                    .with_scale(Vec3::new(0.05, 0.05, 0.05 + vel.length() * 0.006)),
+                ProjectileKind::FlakShell => Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_x(time * 7.0))
+                    .with_uniform_scale(0.2),
             };
             if let Ok(tr) = ctx.world.query_one_mut::<&mut Transform>(entity) {
                 *tr = t;
@@ -890,8 +911,8 @@ impl Visuals {
                     l.intensity = if (time * 4.0).fract() < 0.5 { 4.0 } else { 0.5 };
                 }
             }
-            // Rocket smoke trail.
-            if kind == ProjectileKind::Rocket && self.effects.len() < 400 && pos.distance(cam) > 2.0 {
+            // Rocket and flak shell smoke trail.
+            if matches!(kind, ProjectileKind::Rocket | ProjectileKind::FlakShell) && self.effects.len() < 400 && pos.distance(cam) > 2.0 {
                 let smoke = Material::color(0.55, 0.52, 0.5).with_roughness(1.0);
                 let life = 0.6;
                 self.spawn_effect(
@@ -1034,6 +1055,10 @@ impl Visuals {
             }
             return;
         }
+        if weapon == WeaponKind::Railgun {
+            self.rail(ctx, from, to);
+            return;
+        }
         let mat = Material { base_color: Vec4::new(0.75, 0.45, 1.0, 1.0), ..Default::default() }.unlit();
         let t = Transform::from_translation(from + d * 0.5)
             .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, d / len))
@@ -1044,6 +1069,76 @@ impl Visuals {
             0.3,
             EffectKind::Beam { age: 0.0, life: 0.3, width: 0.07 },
         );
+    }
+
+    /// Railgun: a bright core with a slowly dissolving spiral around it.
+    fn rail(&mut self, ctx: &mut Context, from: Vec3, to: Vec3) {
+        let d = to - from;
+        let len = d.length();
+        let dir = d / len;
+        let core = Material { base_color: Vec4::new(0.85, 1.0, 0.9, 1.0), ..Default::default() }.unlit();
+        let t = Transform::from_translation(from + d * 0.5)
+            .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, dir))
+            .with_scale(Vec3::new(0.035, 0.035, len));
+        self.spawn_effect(
+            ctx,
+            (t, MeshRenderer::new(self.meshes.cube, core).without_shadows(), PointLight { color: Vec3::new(0.4, 1.0, 0.5), intensity: 8.0, range: 5.0 }),
+            0.6,
+            EffectKind::Beam { age: 0.0, life: 0.6, width: 0.035 },
+        );
+        let side = dir.any_orthonormal_vector();
+        let up = dir.cross(side);
+        let step = 0.12;
+        let count = ((len / step) as usize).min(220);
+        let spiral = Material { base_color: Vec4::new(0.3, 0.95, 0.45, 1.0), ..Default::default() }.unlit();
+        let budget = 700usize.saturating_sub(self.effects.len());
+        for k in 0..count.min(budget) {
+            let along = k as f32 * step + 0.3;
+            let a = along * 5.0;
+            let off = (side * a.cos() + up * a.sin()) * 0.09;
+            let life = 0.9 + self.rand() * 0.4;
+            self.spawn_effect(
+                ctx,
+                (Transform::from_translation(from + dir * along + off).with_uniform_scale(0.04), MeshRenderer::new(self.meshes.sphere, spiral).without_shadows()),
+                life,
+                EffectKind::Puff { age: 0.0, life, from: 0.045, to: 0.0, vel: off * 1.2 + Vec3::Y * 0.1 },
+            );
+        }
+    }
+
+    /// Impact hammer shockwave where it connected.
+    pub fn hammer_blast(&mut self, ctx: &mut Context, at: Vec3) {
+        let mat = Material { base_color: Vec4::new(1.0, 0.95, 0.8, 1.0), ..Default::default() }.unlit();
+        self.spawn_effect(
+            ctx,
+            (
+                Transform::from_translation(at).with_uniform_scale(0.1),
+                MeshRenderer::new(self.meshes.sphere, mat).without_shadows(),
+                PointLight { color: Vec3::new(1.0, 0.85, 0.5), intensity: 8.0, range: 4.0 },
+            ),
+            0.18,
+            EffectKind::Puff { age: 0.0, life: 0.18, from: 0.1, to: 0.7, vel: Vec3::ZERO },
+        );
+        let dust = Material::color(0.5, 0.46, 0.42).with_roughness(1.0);
+        for _ in 0..6 {
+            let vel = Vec3::new(self.rand() - 0.5, self.rand() * 0.6, self.rand() - 0.5) * 3.0;
+            self.spawn_effect(
+                ctx,
+                (Transform::from_translation(at).with_uniform_scale(0.06), MeshRenderer::new(self.meshes.sphere, dust).without_shadows()),
+                0.5,
+                EffectKind::Puff { age: 0.0, life: 0.5, from: 0.08, to: 0.25, vel },
+            );
+        }
+    }
+
+    /// Shotgun blast: a tracer per pellet and one big flash.
+    pub fn pellets(&mut self, ctx: &mut Context, muzzle: Vec3, ends: &[Vec3]) {
+        for &e in ends {
+            self.tracer(ctx, muzzle, e, Vec3::new(1.0, 0.85, 0.5));
+        }
+        if let Some(&first) = ends.first() {
+            self.muzzle_flash(ctx, muzzle, (first - muzzle).normalize_or(Vec3::NEG_Z));
+        }
     }
 
     /// Shimmer where a player translocated out and in.

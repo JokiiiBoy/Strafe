@@ -5,52 +5,46 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WeaponKind {
-    Knife = 0,
-    Pistol = 1,
-    Rifle = 2,
-    Sniper = 3,
+    Hammer = 0,
+    Machinegun = 1,
+    Shotgun = 2,
+    Flak = 3,
     Rocket = 4,
     Grenade = 5,
     Shock = 6,
     Lightning = 7,
-    Translocator = 8,
+    Railgun = 8,
+    Translocator = 9,
 }
 
-pub const WEAPON_COUNT: usize = 9;
+pub const WEAPON_COUNT: usize = 10;
 
 impl WeaponKind {
     pub const ALL: [WeaponKind; WEAPON_COUNT] = [
-        WeaponKind::Knife,
-        WeaponKind::Pistol,
-        WeaponKind::Rifle,
-        WeaponKind::Sniper,
+        WeaponKind::Hammer,
+        WeaponKind::Machinegun,
+        WeaponKind::Shotgun,
+        WeaponKind::Flak,
         WeaponKind::Rocket,
         WeaponKind::Grenade,
         WeaponKind::Shock,
         WeaponKind::Lightning,
+        WeaponKind::Railgun,
         WeaponKind::Translocator,
     ];
     pub fn index(self) -> usize {
         self as usize
     }
-    /// Number keys: 1 AK, 2 Deagle, 3 knife, 4 AWP, 5 rockets, 6 grenades,
-    /// 7 shock rifle, 8 lightning gun, 9 translocator.
+    /// Number keys 1-9 follow the arena order; 0 (or T) is the translocator.
     pub fn from_slot(slot: u8) -> Option<Self> {
         match slot {
-            1 => Some(WeaponKind::Rifle),
-            2 => Some(WeaponKind::Pistol),
-            3 => Some(WeaponKind::Knife),
-            4 => Some(WeaponKind::Sniper),
-            5 => Some(WeaponKind::Rocket),
-            6 => Some(WeaponKind::Grenade),
-            7 => Some(WeaponKind::Shock),
-            8 => Some(WeaponKind::Lightning),
-            9 => Some(WeaponKind::Translocator),
+            1..=9 => Some(Self::ALL[slot as usize - 1]),
+            10 => Some(WeaponKind::Translocator),
             _ => None,
         }
     }
     pub fn slot(self) -> u8 {
-        (1..=9).find(|&s| Self::from_slot(s) == Some(self)).unwrap_or(1)
+        self.index() as u8 + 1
     }
     pub fn def(self) -> &'static WeaponDef {
         &WEAPONS[self.index()]
@@ -64,16 +58,22 @@ pub enum ProjectileKind {
     Grenade,
     ShockBall,
     TransDisc,
+    /// Glowing, bouncing flak chunk: damages on touch, no splash.
+    FlakChunk,
+    /// Lobbed flak shell that explodes on impact.
+    FlakShell,
 }
 
 impl ProjectileKind {
-    /// (speed, upward boost, gravity, bounciness, fuse seconds, radius)
     pub fn params(self) -> ProjectileParams {
+        let p = |speed, lift, gravity, bounce, fuse, radius| ProjectileParams { speed, lift, gravity, bounce, fuse, radius };
         match self {
-            ProjectileKind::Rocket => ProjectileParams { speed: 26.0, lift: 0.0, gravity: 0.0, bounce: 0.0, fuse: 8.0, radius: 0.1 },
-            ProjectileKind::Grenade => ProjectileParams { speed: 18.0, lift: 2.5, gravity: 20.0, bounce: 0.55, fuse: 2.5, radius: 0.12 },
-            ProjectileKind::ShockBall => ProjectileParams { speed: 14.0, lift: 0.0, gravity: 0.0, bounce: 0.0, fuse: 5.0, radius: 0.25 },
-            ProjectileKind::TransDisc => ProjectileParams { speed: 17.0, lift: 3.0, gravity: 20.0, bounce: 0.35, fuse: f32::INFINITY, radius: 0.15 },
+            ProjectileKind::Rocket => p(26.0, 0.0, 0.0, 0.0, 8.0, 0.1),
+            ProjectileKind::Grenade => p(18.0, 2.5, 20.0, 0.55, 2.5, 0.12),
+            ProjectileKind::ShockBall => p(14.0, 0.0, 0.0, 0.0, 5.0, 0.25),
+            ProjectileKind::TransDisc => p(17.0, 3.0, 20.0, 0.35, f32::INFINITY, 0.15),
+            ProjectileKind::FlakChunk => p(40.0, 0.0, 8.0, 0.6, 1.1, 0.05),
+            ProjectileKind::FlakShell => p(22.0, 4.0, 18.0, 0.0, 4.0, 0.12),
         }
     }
     /// Explosion (damage at the center, radius, knockback) when it detonates.
@@ -82,7 +82,24 @@ impl ProjectileKind {
             ProjectileKind::Rocket => Some(Explosion { damage: 100.0, radius: 3.6, knockback: 11.0 }),
             ProjectileKind::Grenade => Some(Explosion { damage: 100.0, radius: 3.6, knockback: 9.0 }),
             ProjectileKind::ShockBall => Some(Explosion { damage: 55.0, radius: 1.8, knockback: 5.0 }),
-            ProjectileKind::TransDisc => None,
+            ProjectileKind::FlakShell => Some(Explosion { damage: 90.0, radius: 3.2, knockback: 9.0 }),
+            ProjectileKind::TransDisc | ProjectileKind::FlakChunk => None,
+        }
+    }
+    /// Damage dealt by touching a player (for projectiles without splash).
+    pub fn touch_damage(self) -> f32 {
+        match self {
+            ProjectileKind::FlakChunk => 14.0,
+            _ => 0.0,
+        }
+    }
+    pub fn weapon(self) -> WeaponKind {
+        match self {
+            ProjectileKind::Rocket => WeaponKind::Rocket,
+            ProjectileKind::Grenade => WeaponKind::Grenade,
+            ProjectileKind::ShockBall => WeaponKind::Shock,
+            ProjectileKind::TransDisc => WeaponKind::Translocator,
+            ProjectileKind::FlakChunk | ProjectileKind::FlakShell => WeaponKind::Flak,
         }
     }
 }
@@ -107,11 +124,24 @@ pub struct Explosion {
 /// The shock combo: shooting a shock ball with the shock beam.
 pub const SHOCK_COMBO: Explosion = Explosion { damage: 150.0, radius: 4.8, knockback: 13.0 };
 
+/// Impact hammer: damage and knockback at zero and full charge.
+pub const HAMMER_DAMAGE: (f32, f32) = (35.0, 150.0);
+pub const HAMMER_PUSH: (f32, f32) = (5.0, 14.0);
+/// Velocity given to yourself when you smash the floor or a wall (hammer jump).
+pub const HAMMER_JUMP: (f32, f32) = (5.0, 12.5);
+/// Seconds to reach full charge.
+pub const HAMMER_CHARGE: f32 = 1.0;
+
 /// What the primary fire does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FireMode {
     Hitscan,
-    Projectile(ProjectileKind),
+    /// Several hitscan pellets in a cone (shotgun).
+    Pellets { count: u8, spread: f32 },
+    /// One or more projectiles; `fan` spreads them side by side instead of randomly.
+    Projectiles { kind: ProjectileKind, count: u8, spread: f32, fan: bool },
+    /// Hold to charge, release to smash (impact hammer).
+    Melee,
     /// Throw the disc, or teleport to it if it's already out.
     Translocate,
 }
@@ -122,8 +152,8 @@ pub enum AltMode {
     None,
     /// Cycle the scope's zoom levels.
     Zoom,
-    /// Launch a projectile (with its own fire interval).
-    Projectile(ProjectileKind, f32),
+    /// Launch projectiles (with their own fire interval and ammo cost).
+    Projectiles { kind: ProjectileKind, count: u8, spread: f32, fan: bool, interval: f32, ammo: u16 },
     /// Translocator: recall the disc.
     Recall,
 }
@@ -137,9 +167,9 @@ pub struct WeaponDef {
     pub falloff: f32,
     pub fire_interval: f32,
     pub automatic: bool,
-    /// Rounds per magazine. 0 = needs no ammo (knife, translocator).
+    /// Ammo the weapon holds. 0 = needs no ammo (hammer, translocator).
     pub mag: u16,
-    /// Spare ammo. Weapons with no reserve never reload (arena style).
+    /// Spare ammo. Arena weapons have none and never reload.
     pub reserve: u16,
     pub reload_time: f32,
     pub deploy_time: f32,
@@ -150,13 +180,13 @@ pub struct WeaponDef {
     pub move_spread: f32,
     /// Extra spread while airborne.
     pub air_spread: f32,
-    /// Vertical recoil per shot (radians).
+    /// View kick per shot (radians).
     pub recoil: f32,
     /// Movement speed multiplier while holding this weapon.
     pub speed_scale: f32,
-    /// Bullets continue through players (collaterals!).
+    /// Shots continue through players (collaterals!).
     pub penetrates_players: bool,
-    /// Meters of wall a bullet can go through (wallbangs).
+    /// Meters of wall a shot can go through (wallbangs).
     pub penetration: f32,
     /// Vertical FOV (degrees) for each zoom level; empty = no scope.
     pub zoom_fovs: &'static [f32],
@@ -171,11 +201,11 @@ const BASE: WeaponDef = WeaponDef {
     headshot_mult: 1.0,
     falloff: 1.0,
     fire_interval: 0.5,
-    automatic: false,
+    automatic: true,
     mag: 0,
     reserve: 0,
     reload_time: 0.0,
-    deploy_time: 0.4,
+    deploy_time: 0.35,
     range: 200.0,
     base_spread: 0.0,
     move_spread: 0.0,
@@ -190,69 +220,54 @@ const BASE: WeaponDef = WeaponDef {
 };
 
 pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
-    WeaponDef { name: "Knife", short: "KNIFE", damage: 55.0, fire_interval: 0.5, automatic: true, deploy_time: 0.25, range: 1.9, ..BASE },
     WeaponDef {
-        name: "Deagle",
-        short: "DEAGLE",
-        damage: 53.0,
-        headshot_mult: 4.0,
-        falloff: 0.92,
-        fire_interval: 0.225,
-        mag: 7,
-        reserve: 35,
-        reload_time: 2.0,
-        deploy_time: 0.35,
-        base_spread: 0.004,
-        move_spread: 0.05,
-        air_spread: 0.12,
-        recoil: 0.035,
-        speed_scale: 0.96,
-        penetration: 0.5,
+        name: "Impact Hammer",
+        short: "HAMMER",
+        damage: HAMMER_DAMAGE.1,
+        fire_interval: 0.35,
+        deploy_time: 0.25,
+        range: 2.3,
+        recoil: 0.05,
+        fire: FireMode::Melee,
         ..BASE
     },
     WeaponDef {
-        name: "AK-47",
-        short: "AK47",
-        damage: 36.0,
-        headshot_mult: 4.0,
-        falloff: 0.98,
-        fire_interval: 0.1,
-        automatic: true,
-        mag: 30,
-        reserve: 90,
-        reload_time: 2.4,
-        deploy_time: 0.5,
-        range: 300.0,
-        base_spread: 0.003,
-        move_spread: 0.07,
-        air_spread: 0.15,
-        recoil: 0.011,
-        speed_scale: 0.86,
-        penetration: 0.8,
+        name: "Machinegun",
+        short: "MG",
+        damage: 9.0,
+        headshot_mult: 1.5,
+        fire_interval: 0.09,
+        mag: 150,
+        range: 250.0,
+        base_spread: 0.012,
+        move_spread: 0.012,
+        air_spread: 0.012,
+        recoil: 0.006,
         ..BASE
     },
     WeaponDef {
-        name: "AWP",
-        short: "AWP",
-        damage: 115.0,
-        headshot_mult: 4.0,
-        falloff: 0.99,
-        fire_interval: 1.4,
-        mag: 5,
-        reserve: 30,
-        reload_time: 3.0,
-        deploy_time: 0.6,
-        range: 400.0,
-        // Unscoped: noscopes are possible at close range (that's the point).
-        base_spread: 0.035,
-        move_spread: 0.08,
-        air_spread: 0.06,
+        name: "Super Shotgun",
+        short: "SHOTGUN",
+        damage: 6.0,
+        fire_interval: 1.0,
+        mag: 24,
+        deploy_time: 0.4,
+        range: 120.0,
         recoil: 0.06,
-        speed_scale: 0.8,
-        penetrates_players: true,
-        penetration: 1.6,
-        zoom_fovs: &[30.0, 8.0],
-        alt: AltMode::Zoom,
+        fire: FireMode::Pellets { count: 14, spread: 0.075 },
+        ..BASE
+    },
+    WeaponDef {
+        name: "Flak Cannon",
+        short: "FLAK",
+        damage: 14.0,
+        fire_interval: 0.9,
+        mag: 30,
+        deploy_time: 0.45,
+        recoil: 0.05,
+        speed_scale: 0.95,
+        fire: FireMode::Projectiles { kind: ProjectileKind::FlakChunk, count: 8, spread: 0.09, fan: false },
+        alt: AltMode::Projectiles { kind: ProjectileKind::FlakShell, count: 1, spread: 0.0, fan: false, interval: 1.0, ammo: 1 },
         ..BASE
     },
     WeaponDef {
@@ -260,12 +275,12 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
         short: "ROCKETS",
         damage: 100.0,
         fire_interval: 0.8,
-        automatic: true,
-        mag: 20,
+        mag: 24,
         deploy_time: 0.45,
         recoil: 0.03,
         speed_scale: 0.92,
-        fire: FireMode::Projectile(ProjectileKind::Rocket),
+        fire: FireMode::Projectiles { kind: ProjectileKind::Rocket, count: 1, spread: 0.0, fan: false },
+        alt: AltMode::Projectiles { kind: ProjectileKind::Rocket, count: 3, spread: 0.07, fan: true, interval: 1.4, ammo: 3 },
         ..BASE
     },
     WeaponDef {
@@ -273,52 +288,88 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
         short: "GRENADES",
         damage: 100.0,
         fire_interval: 0.6,
-        automatic: true,
         mag: 25,
         deploy_time: 0.4,
         recoil: 0.02,
         speed_scale: 0.94,
-        fire: FireMode::Projectile(ProjectileKind::Grenade),
+        fire: FireMode::Projectiles { kind: ProjectileKind::Grenade, count: 1, spread: 0.0, fan: false },
         ..BASE
     },
     WeaponDef {
         name: "Shock Rifle",
         short: "SHOCK",
         damage: 45.0,
-        headshot_mult: 1.0,
         fire_interval: 0.7,
-        automatic: true,
         mag: 40,
         deploy_time: 0.4,
         range: 300.0,
         recoil: 0.02,
         speed_scale: 0.95,
-        alt: AltMode::Projectile(ProjectileKind::ShockBall, 0.55),
+        alt: AltMode::Projectiles { kind: ProjectileKind::ShockBall, count: 1, spread: 0.0, fan: false, interval: 0.55, ammo: 1 },
         ..BASE
     },
     WeaponDef {
         name: "Lightning Gun",
         short: "LIGHTNING",
         damage: 8.0,
-        headshot_mult: 1.0,
         fire_interval: 0.05,
-        automatic: true,
         mag: 150,
-        deploy_time: 0.35,
         range: 32.0,
         speed_scale: 0.95,
+        ..BASE
+    },
+    WeaponDef {
+        name: "Railgun",
+        short: "RAIL",
+        damage: 85.0,
+        headshot_mult: 2.0,
+        fire_interval: 1.5,
+        mag: 15,
+        deploy_time: 0.5,
+        range: 400.0,
+        recoil: 0.05,
+        penetrates_players: true,
+        penetration: 1.0,
+        zoom_fovs: &[30.0, 12.0],
+        alt: AltMode::Zoom,
         ..BASE
     },
     WeaponDef {
         name: "Translocator",
         short: "TRANSLOC",
         fire_interval: 0.35,
+        automatic: false,
         deploy_time: 0.2,
         fire: FireMode::Translocate,
         alt: AltMode::Recall,
         ..BASE
     },
 ];
+
+/// Deterministic directions for multi-shot weapons (shotgun pellets, flak
+/// chunks, rocket fans). Identical on client and server for the same seed.
+pub fn spread_dirs(dir: Vec3, count: u8, spread: f32, fan: bool, seed: u32) -> Vec<Vec3> {
+    if count <= 1 {
+        return vec![dir];
+    }
+    let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+    let up = right.cross(dir);
+    (0..count as u32)
+        .map(|k| {
+            if fan {
+                let t = k as f32 / (count - 1) as f32 * 2.0 - 1.0;
+                return (dir + right * (t * spread)).normalize();
+            }
+            // First pellet dead center, the rest spread evenly with jitter.
+            if k == 0 {
+                return dir;
+            }
+            let a = (k as f32 + rand01(seed, 10 + k) * 0.8) / (count - 1) as f32 * std::f32::consts::TAU;
+            let r = spread * (0.35 + 0.65 * rand01(seed, 40 + k).sqrt());
+            (dir + right * (a.cos() * r) + up * (a.sin() * r)).normalize()
+        })
+        .collect()
+}
 
 /// Per-player weapon state. Timers count down in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -337,12 +388,14 @@ pub struct WeaponState {
     pub alt_held: bool,
     /// Bit per [`WeaponKind`]: which weapons the player has.
     pub owned: u16,
+    /// Impact hammer charge in seconds (while the trigger is held).
+    pub charge: f32,
 }
 
 impl Default for WeaponState {
     fn default() -> Self {
         let mut s = Self {
-            current: WeaponKind::Rifle,
+            current: WeaponKind::Machinegun,
             mags: [0; WEAPON_COUNT],
             reserves: [0; WEAPON_COUNT],
             cooldown: 0.0,
@@ -354,6 +407,7 @@ impl Default for WeaponState {
             attack_held: false,
             alt_held: false,
             owned: u16::MAX,
+            charge: 0.0,
         };
         for w in WeaponKind::ALL {
             s.mags[w.index()] = w.def().mag;
@@ -383,10 +437,11 @@ impl WeaponState {
         true
     }
 
-    /// Arena loadout: knife, Deagle, AK and translocator; power weapons are pickups.
+    /// Arena loadout: impact hammer, machinegun and translocator; everything
+    /// else is a pickup.
     pub fn arena_loadout() -> Self {
         let mut s = Self { owned: 0, ..Self::default() };
-        for w in [WeaponKind::Knife, WeaponKind::Pistol, WeaponKind::Rifle, WeaponKind::Translocator] {
+        for w in [WeaponKind::Hammer, WeaponKind::Machinegun, WeaponKind::Translocator] {
             s.owned |= 1 << w.index();
         }
         for w in WeaponKind::ALL {
@@ -408,15 +463,25 @@ pub struct WeaponInput {
     pub select: Option<WeaponKind>,
 }
 
-/// A bullet (or knife swing) fired this tick.
+/// A shot (or hammer smash) fired this tick.
 #[derive(Debug, Clone, Copy)]
 pub struct Shot {
     pub weapon: WeaponKind,
     pub origin: Vec3,
     pub dir: Vec3,
     pub scoped: bool,
-    /// Right-click fire (shock ball, translocator recall).
+    /// Right-click fire (shock ball, rocket fan, flak shell, recall).
     pub alt: bool,
+    /// Hammer charge, 0..1 (1 for everything else).
+    pub power: f32,
+    /// Drives pellet and chunk spread; same on client and server.
+    pub seed: u32,
+}
+
+impl Shot {
+    pub fn new(weapon: WeaponKind, origin: Vec3, dir: Vec3) -> Self {
+        Self { weapon, origin, dir, scoped: false, alt: false, power: 1.0, seed: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -439,18 +504,10 @@ pub fn rand01(seed: u32, n: u32) -> f32 {
     (x >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// Recoil (pitch up, yaw) applied to bullets after `index` shots of a spray.
+/// View kick (pitch up, yaw) after `index` quick shots. Arena guns only
+/// kick the view a little; there are no spray patterns to learn.
 pub fn recoil_offset(kind: WeaponKind, index: f32) -> (f32, f32) {
-    let def = kind.def();
-    if kind != WeaponKind::Rifle {
-        return (def.recoil * index.min(3.0), 0.0);
-    }
-    // AK-style spray: climbs for ~9 shots, then wanders left and right.
-    let climb = index.min(9.0);
-    let after = (index - 9.0).max(0.0);
-    let pitch = def.recoil * (climb + after * 0.15);
-    let yaw = def.recoil * (0.6 * (index * 0.55).sin() * (index / 6.0).min(1.0) + after * 0.25 * (after * 0.35).sin());
-    (pitch, yaw)
+    (kind.def().recoil * index.min(3.0), 0.0)
 }
 
 /// Aim direction for yaw/pitch.
@@ -466,9 +523,6 @@ pub fn current_spread(ws: &WeaponState, speed_frac: f32, on_ground: bool, ducked
     let mut spread = def.base_spread + def.move_spread * speed_frac.clamp(0.0, 1.0);
     if !on_ground {
         spread += def.air_spread;
-    }
-    if ws.current == WeaponKind::Sniper && ws.zoom > 0 {
-        spread -= def.base_spread; // scoped: perfectly accurate when still
     }
     if ducked {
         spread *= 0.8;
@@ -502,6 +556,7 @@ pub fn step_weapon(
     if let Some(kind) = input.select.filter(|k| ws.owns(*k)) {
         if kind != ws.current {
             ws.current = kind;
+            ws.charge = 0.0;
             ws.deploy = kind.def().deploy_time;
             ws.reload = 0.0;
             ws.zoom = 0;
@@ -536,29 +591,45 @@ pub fn step_weapon(
                 ev.zoom_changed = true;
             }
         }
-        AltMode::Projectile(_, interval) => {
+        AltMode::Projectiles { interval, ammo, .. } => {
             if input.alt && ws.cooldown <= 0.0 && ws.deploy <= 0.0 && ws.mags[i] > 0 {
-                ws.mags[i] -= 1;
+                ws.mags[i] = ws.mags[i].saturating_sub(ammo);
                 ws.cooldown = interval;
                 ws.since_shot = 0.0;
-                ev.shot = Some(Shot { weapon: ws.current, origin: eye, dir: view_dir(yaw, pitch), scoped: false, alt: true });
+                ev.shot = Some(Shot { alt: true, seed, ..Shot::new(ws.current, eye, view_dir(yaw, pitch)) });
             }
         }
         AltMode::Recall => {
             if input.alt && !ws.alt_held {
-                ev.shot = Some(Shot { weapon: ws.current, origin: eye, dir: view_dir(yaw, pitch), scoped: false, alt: true });
+                ev.shot = Some(Shot { alt: true, seed, ..Shot::new(ws.current, eye, view_dir(yaw, pitch)) });
             }
         }
         AltMode::None => {}
     }
     ws.alt_held = input.alt;
 
+    if def.fire == FireMode::Melee {
+        // Impact hammer: hold to charge, let go to smash.
+        let ready = ws.cooldown <= 0.0 && ws.deploy <= 0.0;
+        if input.attack && ready {
+            ws.charge = (ws.charge + dt).min(HAMMER_CHARGE);
+        } else if !input.attack && ws.charge > 0.0 {
+            let power = ws.charge / HAMMER_CHARGE;
+            ws.charge = 0.0;
+            ws.cooldown = def.fire_interval;
+            ws.since_shot = 0.0;
+            ev.shot = Some(Shot { power, seed, ..Shot::new(ws.current, eye, view_dir(yaw, pitch)) });
+        }
+        ws.attack_held = input.attack;
+        return ev;
+    }
+
     let trigger = input.attack && (def.automatic || !ws.attack_held);
     if trigger && ev.shot.is_none() && ws.cooldown <= 0.0 && ws.deploy <= 0.0 && ws.reload <= 0.0 {
         if def.mag == 0 {
-            // Knife and translocator need no ammo.
+            // The translocator needs no ammo.
             ws.cooldown = def.fire_interval;
-            ev.shot = Some(Shot { weapon: ws.current, origin: eye, dir: view_dir(yaw, pitch), scoped: false, alt: false });
+            ev.shot = Some(Shot { seed, ..Shot::new(ws.current, eye, view_dir(yaw, pitch)) });
         } else if ws.mags[i] > 0 {
             ws.mags[i] -= 1;
             ws.cooldown = def.fire_interval;
@@ -570,7 +641,7 @@ pub fn step_weapon(
             let a = rand01(seed, 1) * std::f32::consts::TAU;
             let r = rand01(seed, 2).sqrt() * spread;
             let dir = (dir + right * (a.cos() * r) + up * (a.sin() * r)).normalize();
-            ev.shot = Some(Shot { weapon: ws.current, origin: eye, dir, scoped: ws.zoom > 0, alt: false });
+            ev.shot = Some(Shot { scoped: ws.zoom > 0, seed, ..Shot::new(ws.current, eye, dir) });
             ws.recoil_index += 1.0;
             ws.since_shot = 0.0;
         } else if !ws.attack_held {
@@ -595,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn rifle_fires_at_its_rate_and_reloads() {
+    fn machinegun_fires_at_its_rate() {
         let mut ws = WeaponState::default();
         let mut shots = 0;
         for t in 0..64 {
@@ -603,21 +674,26 @@ mod tests {
                 shots += 1;
             }
         }
-        // 600 rpm for one second ≈ 10 shots.
-        assert!((10..=11).contains(&shots), "{shots}");
-        assert_eq!(ws.mags[WeaponKind::Rifle.index()], 30 - shots as u16);
+        // One shot every 0.09 s for a second ≈ 11-12 shots.
+        assert!((11..=12).contains(&shots), "{shots}");
+        assert_eq!(ws.mags[WeaponKind::Machinegun.index()], 150 - shots as u16);
     }
 
     #[test]
-    fn spray_climbs_and_spread_is_deterministic() {
-        let (p1, _) = recoil_offset(WeaponKind::Rifle, 1.0);
-        let (p8, _) = recoil_offset(WeaponKind::Rifle, 8.0);
-        assert!(p8 > p1 * 5.0);
+    fn spread_is_deterministic() {
         let mut a = WeaponState::default();
         let mut b = WeaponState::default();
         let sa = fire(&mut a, true, 42).shot.unwrap();
         let sb = fire(&mut b, true, 42).shot.unwrap();
         assert_eq!(sa.dir, sb.dir);
+        let p1 = spread_dirs(Vec3::NEG_Z, 14, 0.075, false, 7);
+        let p2 = spread_dirs(Vec3::NEG_Z, 14, 0.075, false, 7);
+        assert_eq!(p1, p2);
+        assert_eq!(p1.len(), 14);
+        assert!(p1.iter().all(|d| d.dot(Vec3::NEG_Z) > 0.99));
+        assert!(p1.iter().skip(1).all(|d| d.dot(Vec3::NEG_Z) < 0.99999), "pellets spread out");
+        let fan = spread_dirs(Vec3::NEG_Z, 3, 0.07, true, 0);
+        assert!(fan[0].x < 0.0 && fan[1] == Vec3::NEG_Z && fan[2].x > 0.0);
     }
 
     #[test]
@@ -629,32 +705,47 @@ mod tests {
                 shots += 1;
             }
         }
-        assert_eq!(shots, 20, "rocket launcher holds 20 rockets");
+        assert_eq!(shots, 24, "rocket launcher holds 24 rockets");
         assert_eq!(ws.reload, 0.0);
     }
 
     #[test]
-    fn shock_alt_fire_and_translocator_recall() {
+    fn alt_fires_and_translocator_recall() {
+        let alt = |ws: &mut WeaponState, seed| {
+            step_weapon(ws, &WeaponInput { alt: true, ..Default::default() }, Vec3::ZERO, 0.0, 0.0, 0.0, true, false, seed, 1.0 / 64.0)
+        };
         let mut ws = WeaponState { current: WeaponKind::Shock, ..Default::default() };
-        let ev = step_weapon(&mut ws, &WeaponInput { alt: true, ..Default::default() }, Vec3::ZERO, 0.0, 0.0, 0.0, true, false, 1, 1.0 / 64.0);
-        assert!(ev.shot.is_some_and(|s| s.alt));
+        assert!(alt(&mut ws, 1).shot.is_some_and(|s| s.alt));
+        // The rocket fan costs three rockets.
+        let mut ws = WeaponState { current: WeaponKind::Rocket, ..Default::default() };
+        assert!(alt(&mut ws, 1).shot.is_some_and(|s| s.alt));
+        assert_eq!(ws.mags[WeaponKind::Rocket.index()], 21);
         let mut ws = WeaponState { current: WeaponKind::Translocator, ..Default::default() };
         let throw = fire(&mut ws, true, 1).shot.unwrap();
         assert!(!throw.alt);
-        let recall = step_weapon(&mut ws, &WeaponInput { alt: true, ..Default::default() }, Vec3::ZERO, 0.0, 0.0, 0.0, true, false, 2, 1.0 / 64.0);
-        assert!(recall.shot.is_some_and(|s| s.alt));
+        assert!(alt(&mut ws, 2).shot.is_some_and(|s| s.alt));
     }
 
     #[test]
-    fn empty_mag_auto_reloads() {
-        let mut ws = WeaponState { current: WeaponKind::Pistol, ..Default::default() };
-        ws.mags[1] = 0;
-        let ev = fire(&mut ws, true, 0);
-        assert!(ev.dry_fire && ev.reload_started);
-        for t in 0..200 {
-            fire(&mut ws, false, t);
+    fn hammer_charges_while_held() {
+        let mut ws = WeaponState { current: WeaponKind::Hammer, ..Default::default() };
+        for t in 0..32 {
+            assert!(fire(&mut ws, true, t).shot.is_none(), "holding only charges");
         }
-        assert_eq!(ws.mags[1], 7);
-        assert_eq!(ws.reserves[1], 28);
+        let shot = fire(&mut ws, false, 99).shot.expect("release smashes");
+        assert!((shot.power - 0.5).abs() < 0.05, "{}", shot.power);
+        for t in 0..200 {
+            fire(&mut ws, true, t);
+        }
+        let shot = fire(&mut ws, false, 99).shot.unwrap();
+        assert_eq!(shot.power, 1.0, "charge caps out");
+    }
+
+    #[test]
+    fn slots_map_to_weapons() {
+        for w in WeaponKind::ALL {
+            assert_eq!(WeaponKind::from_slot(w.slot()), Some(w));
+        }
+        assert_eq!(WeaponKind::from_slot(10), Some(WeaponKind::Translocator));
     }
 }

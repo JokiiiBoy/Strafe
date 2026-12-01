@@ -62,8 +62,8 @@ mod tests {
     }
 
     #[test]
-    fn rifle_pierces_thin_wall_but_not_thick() {
-        let def = WeaponKind::Rifle.def();
+    fn railgun_pierces_thin_wall_but_not_thick() {
+        let def = WeaponKind::Railgun.def();
         let thin = trace_bullet(&wall_world(0.2), Vec3::ZERO, Vec3::X, def);
         assert_eq!(thin.stop, def.range);
         assert_eq!(thin.impacts.len(), 2);
@@ -76,8 +76,8 @@ mod tests {
     }
 
     #[test]
-    fn knife_never_penetrates() {
-        let p = trace_bullet(&wall_world(0.05), Vec3::ZERO, Vec3::X, WeaponKind::Knife.def());
-        assert!(p.stop <= WeaponKind::Knife.def().range);
+    fn hammer_never_penetrates() {
+        let p = trace_bullet(&wall_world(0.05), Vec3::ZERO, Vec3::X, WeaponKind::Hammer.def());
+        assert!(p.stop <= WeaponKind::Hammer.def().range);
     }
 }

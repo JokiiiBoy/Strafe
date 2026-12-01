@@ -1,6 +1,6 @@
 # STRAFE
 
-A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf, crouch-jumps), **CS-style gunplay** and **trickshot scoring**. Play deathmatch, team deathmatch or team elimination rounds against friends or bots, on your own servers.
+A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf, crouch-jumps), **Quake / UT-style arena weapons** and **trickshot scoring**. Play deathmatch, team deathmatch or team elimination rounds against friends or bots, on your own servers.
 
 Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), the open-source engine (MIT) that anyone can use for their own games. STRAFE itself is a separate, private project that pulls the engine in as a git dependency.
 
@@ -107,12 +107,11 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | Shift | walk (silent footsteps) |
 | Left mouse | shoot (spectating: next player) |
 | F | inspect weapon |
-| Right mouse | alt-fire: AWP scope, shock ball, recall translocator disc |
-| 1 / 2 / 3 / 4 | AK-47 / Deagle / Knife / AWP |
-| 5 / 6 / 7 / 8 | Rocket Launcher / Grenade Launcher / Shock Rifle / Lightning Gun |
-| 9 or T | Translocator |
+| Right mouse | alt-fire: flak shell, 3-rocket spread, shock ball, railgun zoom, recall translocator disc |
+| 1 / 2 / 3 / 4 / 5 | Impact Hammer / Machinegun / Super Shotgun / Flak Cannon / Rocket Launcher |
+| 6 / 7 / 8 / 9 | Grenade Launcher / Shock Rifle / Lightning Gun / Railgun |
+| 0 or T | Translocator |
 | Q | last weapon |
-| R | reload |
 | Tab | scoreboard |
 | M | switch team |
 | Y / U | chat / team chat |
@@ -152,20 +151,16 @@ Everything is built procedurally from colored primitives (no asset files), using
 - **Animation**: legs use inverse kinematics, so feet step in the direction a player actually moves. You can see enemies strafe, knees bend when crouching, and legs tuck in the air.
   - Arms grip the gun at the pistol grip and handguard, and follow where the player aims.
   - Players breathe, lean into strafes, dip on landing, kick back when firing, and lower the gun when switching.
-  - On a reload the left hand pulls the magazine out and slaps a new one in.
   - Deaths fall away from the killer, knees buckling first.
 - **Guns**
-  - AK-47 with wood furniture and a curved magazine.
-  - Deagle with a chrome slide.
-  - AWP with a scope, bolt and muzzle brake.
-  - Knife with a tapered blade.
+  - Impact Hammer: a yellow pneumatic piston with a studded striking plate.
+  - Machinegun with a vented shroud, carry handle and drum magazine.
+  - Double-barreled Super Shotgun with walnut stock and hammers.
+  - Flak Cannon with heat fins, four bores and a glowing ammo window.
+  - Three-barrel Rocket Launcher, Railgun with glowing coils between twin rails.
   - The same models are used in first and third person.
-- **First person**: your arms in your team's outfit hold the gun.
-  - The magazine visibly drops out and returns during reloads.
-  - The knife slashes in an arc.
-  - The AWP cycles its bolt after each shot.
-  - **F** inspects your weapon.
-- **Effects**: brass shell casings eject and bounce off the level, impacts leave bullet holes with sparks and dust puffs, muzzle flashes are star-shaped with light, and hits spray blood.
+- **First person**: your arms in your team's outfit hold the gun. The hammer punches forward, the shotgun and railgun kick and recover, and **F** inspects your weapon.
+- **Effects**: glowing flak chunks that bounce around corners, a railgun trail that spirals and slowly dissolves, pellet tracers, a hammer shockwave, brass casings, bullet holes with sparks, star-shaped muzzle flashes with light, and blood.
 
 ![First person](docs/firstperson.png)
 
@@ -182,40 +177,44 @@ Movement is a faithful port of the Quake/Source `pmove` model, using CS:GO's val
 - The speedometer (units/second) turns green when a hop gained speed.
 - Air acceleration defaults to 100 (bhop-server feel). `airaccel 12` gives stock CS:GO.
 
-## Guns
+## Weapons
 
-| | Damage | Headshot | Wall penetration | Notes |
+![Weapons](docs/weapons.png)
+
+Arena weapons in the spirit of Quake and UT2003. Nothing reloads: every gun holds all its ammo, and you refill by picking it up again.
+
+| Key | Weapon | Primary | Right-click | Notes |
 |---|---|---|---|---|
-| AK-47 | 36 | ×4 (one-tap) | 0.8 m | 600 rpm, learnable spray pattern |
-| Deagle | 53 | ×4 | 0.5 m | semi-auto, punishing while moving |
-| AWP | 115 | ×4 | 1.6 m | one-shot body, even through thin walls. Close-range noscopes work. **Bullets go through players** |
-| Knife | 55 | – | – | fastest movement |
+| 1 | **Impact Hammer** | hold to charge, release to smash (35–150 damage) | – | smash the floor or a wall to **hammer jump**: the more charge, the higher you fly |
+| 2 | **Machinegun** | fast hitscan, 9 damage | – | your starting gun |
+| 3 | **Super Shotgun** | 14 pellets, 6 damage each | – | devastating up close, shoves people around |
+| 4 | **Flak Cannon** | 8 glowing chunks that **bounce off walls** | flak shell (90 damage splash) | shoot around corners |
+| 5 | Rocket Launcher | rocket, 100 damage with splash | **3 rockets in a spread** | **rocket jump**: shoot your feet while jumping. You take 40% of your own splash damage |
+| 6 | Grenade Launcher | bouncing grenade, 2.5 s fuse | – | explodes on contact with players |
+| 7 | Shock Rifle | instant beam, 45 damage | slow energy ball | **shock combo**: shoot your ball with the beam for a huge 150-damage blast |
+| 8 | Lightning Gun | continuous beam, 160 damage/s | – | short range (32 m), no spread |
+| 9 | **Railgun** | piercing rail, 85 damage (headshot ×2) | zoom (2 levels) | goes **through players** and thin walls. Noscopes work |
+| 0 / T | Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
 
-### Arena weapons
-
-| | Primary | Right-click | Notes |
-|---|---|---|---|
-| Rocket Launcher | rocket, 100 damage with splash | – | **rocket jump**: shoot your feet while jumping. You take 40% of your own splash damage |
-| Grenade Launcher | bouncing grenade, 2.5 s fuse | – | explodes on contact with players |
-| Shock Rifle | instant beam, 45 damage | slow energy ball | **shock combo**: shoot your ball with the beam for a huge 150-damage blast |
-| Lightning Gun | continuous beam, 160 damage/s | – | short range (32 m), no spread |
-| Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
-
-Explosions knock everyone around, including you, so splash weapons are movement tools too. Arena weapons don't reload: they hold all their ammo.
+Explosions, shotgun blasts and the hammer knock everyone around, including you, so they double as movement tools.
 
 ### Pickups
 
-You spawn with the knife, Deagle, AK-47 and translocator. The power weapons lie around the map, Quake style:
-- rockets on mid, the shock rifle on top of the rune tower, the AWP in the sniper nest, the lightning gun on the catwalk, and grenades by the surf ramp.
+You spawn with the Impact Hammer, Machinegun and Translocator. Everything else lies around the map, Quake style:
+- rockets on mid, the shock rifle on top of the rune tower, the railgun in the sniper nest, the lightning gun on the catwalk, grenades by the surf ramp, and the shotgun and flak cannon on the floor near the wallbang panels.
 - health packs (+25) are spread around, and **mega health** (+100, up to 200, slowly wears off) sits on the surf start platform.
 
-Picking up a weapon you don't have switches to it, and picking it up again refills its ammo. Weapons come back after 15 s, health after 20 s and mega after 45 s. Place items in your own maps with `item rocket|grenade|shock|lightning|awp|health|mega x y z`. Servers can set `loadout all` to give everyone every weapon instead.
+Picking up a weapon you don't have switches to it, and picking it up again refills its ammo. Weapons come back after 15 s, health after 20 s and mega after 45 s. Place items in your own maps with `item shotgun|flak|rocket|grenade|shock|lightning|rail|mg|health|mega x y z`. Servers can set `loadout all` to give everyone every weapon instead.
 
-Your own rockets, grenades, shock balls and translocator discs appear the instant you fire, and translocator teleports happen instantly on your screen. The server fast-forwards your projectiles by your ping so the two match up.
+Your own rockets, flak, grenades, shock balls and translocator discs appear the instant you fire, and translocator teleports happen instantly on your screen. The server fast-forwards your projectiles by your ping so the two match up.
 
-**Wallbangs**: bullets go through walls up to the gun's penetration depth, losing damage the thicker the wall. The map has thin wooden panels around mid for this. Entry and exit holes appear on both sides.
+**Wallbangs**: the railgun goes through up to 1 m of wall, losing damage the thicker the wall. The map has thin wooden panels around mid for this.
 
-Accuracy depends on movement: stand still, crouch or counter-strafe for precise shots. Recoil and spread are deterministic per shot, so the tracers you see match what the server hits.
+Spread, shotgun pellets and flak chunks are deterministic per shot, so the tracers you see match what the server hits.
+
+### Sound
+
+Every sound is synthesized when the game starts (no audio files): resonant filters, FM synthesis, saturation and a room reverb. Most weapons have several variations so rapid fire doesn't repeat the same sample, footsteps vary, and weapon, health and mega pickups each have their own sound.
 
 ## Trickshots and scoring
 
@@ -227,12 +226,12 @@ A kill is worth 100 points, plus a bonus for every trick (tricks stack):
 | 360 | spin a full turn in the ~0.8 s before the kill | +250 |
 | SHOCK COMBO | kill with a shock combo | +150 |
 | DIRECT HIT | rocket/grenade/ball hits the victim directly | +75 |
-| COLLATERAL | 2+ kills with one AWP bullet | +200 |
-| NOSCOPE | AWP kill without scoping | +150 |
+| COLLATERAL | 2+ kills with one rail | +200 |
+| NOSCOPE | unscoped railgun kill from 12 m+ | +150 |
 | AIRBORNE | you're in the air | +100 |
 | WALLBANG | through a wall | +100 |
-| SLICED | knife kill | +100 |
-| QUICKSCOPE | AWP kill within 0.4 s of scoping | +75 |
+| SMASHED | impact hammer kill | +100 |
+| QUICKSCOPE | railgun kill within 0.4 s of zooming | +75 |
 | MIDAIR | your victim is in the air | +75 |
 | SPEEDY | moving faster than 1.5× run speed | +75 |
 | HEADSHOT / LONGSHOT (35 m+) | | +50 each |
@@ -280,7 +279,7 @@ src/
 ├── main.rs            command line: menu / host / join / dedicated
 ├── shared/            deterministic code used by client and server
 │   ├── movement.rs    Source-style pmove
-│   ├── weapons.rs     weapon table, spread, recoil, reload/scope state machine
+│   ├── weapons.rs     weapon table, spread patterns, hammer charge, alt-fire state machine
 │   ├── ballistics.rs  bullet paths and wall penetration
 │   ├── projectile.rs  projectile physics and translocator landing (shared for prediction)
 │   ├── player.rs      UserCmd, PlayerState, simulate(), hitboxes
@@ -302,7 +301,7 @@ src/
     ├── visuals.rs     animation rig, player models, first-person arms and gun, effects
     ├── textures.rs    procedural pixel-art textures
     ├── hud.rs         crosshair, scope, kill feed, team scores, scoreboard
-    └── sounds.rs      synthesized sound effects
+    └── sounds.rs      synthesizer: filters, FM, reverb, sound banks
 deploy/                server.cfg, systemd service, install script, Dockerfile
 ```
 

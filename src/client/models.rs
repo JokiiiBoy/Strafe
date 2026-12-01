@@ -229,6 +229,11 @@ fn barrel(m: &mut Mesh, y: f32, z0: f32, z1: f32, r: f32, color: Vec4) {
     tube(m, v(0.0, y, z0), v(0.0, y, z1), r, r, color);
 }
 
+/// Straight tube along Z, off the center line.
+fn barrel_at(m: &mut Mesh, x: f32, y: f32, z0: f32, z1: f32, r: f32, color: Vec4) {
+    tube(m, v(x, y, z0), v(x, y, z1), r, r, color);
+}
+
 /// Box with softened (chamfered) edges.
 fn rounded(m: &mut Mesh, center: Vec3, size: Vec3, bevel: f32, rot: Quat, color: Vec4) {
     m.append(&Mesh::beveled_box(size, bevel), Mat4::from_rotation_translation(rot, center), color);
@@ -239,105 +244,139 @@ pub fn weapon(kind: WeaponKind) -> WeaponModel {
     let black = srgb(0.07, 0.07, 0.08);
     let mut m = Mesh::default();
     match kind {
-        WeaponKind::Rifle => {
-            let wood = srgb(0.55, 0.30, 0.13);
-            let wood_dark = srgb(0.42, 0.22, 0.10);
-            rounded(&mut m, v(0.0, 0.035, -0.12), v(0.05, 0.065, 0.36), 0.012, q(), steel); // receiver
-            barrel(&mut m, 0.068, 0.05, -0.29, 0.024, darker(steel, 1.25)); // rounded dust cover
-            barrel(&mut m, 0.055, -0.29, -0.74, 0.011, black); // barrel
-            barrel(&mut m, 0.083, -0.29, -0.54, 0.011, steel); // gas tube
-            barrel(&mut m, 0.055, -0.72, -0.79, 0.017, black); // muzzle brake
-            rounded(&mut m, v(0.0, 0.085, -0.66), v(0.012, 0.05, 0.016), 0.004, q(), black); // front sight
-            tube(&mut m, v(0.0, 0.11, -0.665), v(0.0, 0.11, -0.655), 0.014, 0.014, black); // sight hood
-            rounded(&mut m, v(0.0, 0.1, -0.06), v(0.022, 0.025, 0.05), 0.006, q(), black); // rear sight
-            rounded(&mut m, v(0.0, 0.03, -0.4), v(0.06, 0.048, 0.2), 0.016, q(), wood); // lower handguard
-            barrel(&mut m, 0.086, -0.31, -0.49, 0.022, wood); // upper handguard
-            rounded(&mut m, v(0.0, -0.05, 0.015), v(0.036, 0.11, 0.046), 0.012, Quat::from_rotation_x(0.3), wood_dark); // grip
-            tube(&mut m, v(0.0, -0.028, -0.02), v(0.0, -0.028, -0.09), 0.008, 0.008, steel); // trigger guard
-            rounded(&mut m, v(0.0, -0.012, -0.05), v(0.006, 0.026, 0.008), 0.002, q(), black); // trigger
-            m.append(&Mesh::tapered_box(v(0.045, 0.32, 0.075), Vec2::new(0.045, 0.13), Vec2::ZERO), Mat4::from_rotation_translation(Quat::from_rotation_x(1.52), v(0.0, 0.0, 0.22)), wood);
-            rounded(&mut m, v(0.0, -0.015, 0.385), v(0.05, 0.14, 0.016), 0.006, q(), black); // butt plate
-            let mut mag = Mesh::default();
-            let bake = srgb(0.52, 0.24, 0.10);
-            for (k, (y, z, r)) in [(-0.035, 0.0, 0.12), (-0.095, 0.014, 0.3), (-0.15, 0.036, 0.48)].into_iter().enumerate() {
-                rounded(&mut mag, v(0.0, y, z), v(0.034, 0.068 - k as f32 * 0.004, 0.064), 0.009, Quat::from_rotation_x(r), bake);
+        WeaponKind::Machinegun => {
+            // Chunky arena machinegun: boxy receiver, vented shroud, drum mag.
+            let gun = srgb(0.30, 0.31, 0.33);
+            let brass = srgb(0.62, 0.48, 0.22);
+            rounded(&mut m, v(0.0, 0.04, -0.1), v(0.07, 0.09, 0.34), 0.016, q(), gun); // receiver
+            rounded(&mut m, v(0.0, 0.095, -0.1), v(0.05, 0.02, 0.3), 0.006, q(), darker(gun, 0.7)); // top rail
+            barrel(&mut m, 0.04, -0.27, -0.56, 0.032, darker(gun, 0.8)); // shroud
+            for k in 0..5 {
+                let z = -0.3 - k as f32 * 0.055;
+                for k in 0..4 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                    let (y, x) = (0.04 + a.sin() * 0.03, a.cos() * 0.03);
+                    rounded(&mut m, v(x, y, z), v(0.012, 0.012, 0.03), 0.003, q(), black); // vents
+                }
             }
-            rounded(&mut mag, v(0.0, -0.18, 0.05), v(0.038, 0.016, 0.06), 0.005, Quat::from_rotation_x(0.5), darker(bake, 0.7)); // base plate
+            barrel(&mut m, 0.04, -0.56, -0.64, 0.014, black); // barrel
+            tube(&mut m, v(0.0, 0.04, -0.62), v(0.0, 0.04, -0.66), 0.018, 0.022, black); // flash hider
+            // Carry handle.
+            rounded(&mut m, v(0.0, 0.165, -0.1), v(0.022, 0.018, 0.2), 0.006, q(), black);
+            for z in [-0.19, -0.01] {
+                rounded(&mut m, v(0.0, 0.13, z), v(0.02, 0.06, 0.02), 0.005, q(), black);
+            }
+            rounded(&mut m, v(0.0, -0.05, 0.02), v(0.036, 0.11, 0.048), 0.012, Quat::from_rotation_x(0.3), black); // grip
+            tube(&mut m, v(0.0, -0.01, -0.02), v(0.0, -0.01, -0.09), 0.008, 0.008, gun); // trigger guard
+            rounded(&mut m, v(0.0, 0.03, 0.17), v(0.05, 0.08, 0.16), 0.02, q(), darker(gun, 0.75)); // stock
+            rounded(&mut m, v(0.0, 0.0, 0.25), v(0.055, 0.12, 0.02), 0.006, q(), black); // butt pad
+            rounded(&mut m, v(0.0, -0.01, -0.36), v(0.034, 0.07, 0.05), 0.012, q(), black); // fore grip
+            let mut mag = Mesh::default();
+            // Drum magazine with a brass window.
+            tube(&mut mag, v(-0.035, -0.06, 0.0), v(0.035, -0.06, 0.0), 0.065, 0.065, darker(gun, 0.6));
+            tube(&mut mag, v(0.036, -0.06, 0.0), v(0.04, -0.06, 0.0), 0.04, 0.04, brass);
+            tube(&mut mag, v(-0.04, -0.06, 0.0), v(-0.036, -0.06, 0.0), 0.04, 0.04, brass);
+            rounded(&mut mag, v(0.0, -0.005, 0.0), v(0.03, 0.03, 0.05), 0.006, q(), darker(gun, 0.6));
             WeaponModel {
                 body: m,
                 mag: Some(mag),
-                mag_pos: v(0.0, 0.0, -0.18),
-                muzzle: v(0.0, 0.055, -0.79),
-                support: Some(v(0.0, 0.0, -0.4)),
-                eject: v(0.03, 0.07, -0.12),
+                mag_pos: v(0.0, 0.0, -0.17),
+                muzzle: v(0.0, 0.04, -0.66),
+                support: Some(v(0.0, -0.02, -0.36)),
+                eject: v(0.04, 0.06, -0.1),
             }
         }
-        WeaponKind::Pistol => {
-            let chrome = srgb(0.62, 0.63, 0.66);
-            rounded(&mut m, v(0.0, 0.065, -0.08), v(0.04, 0.042, 0.25), 0.009, q(), chrome); // slide
-            rounded(&mut m, v(0.0, 0.09, -0.08), v(0.012, 0.012, 0.23), 0.004, q(), darker(chrome, 0.8)); // rib
-            rounded(&mut m, v(0.0, 0.028, -0.07), v(0.036, 0.034, 0.2), 0.008, q(), darker(chrome, 0.85)); // frame
-            barrel(&mut m, 0.065, -0.2, -0.212, 0.012, black); // bore
-            rounded(&mut m, v(0.0, -0.045, 0.02), v(0.035, 0.11, 0.052), 0.013, Quat::from_rotation_x(0.25), black); // grip
-            tube(&mut m, v(0.0, -0.005, -0.03), v(0.0, -0.005, -0.1), 0.008, 0.008, darker(chrome, 0.6)); // trigger guard
-            rounded(&mut m, v(0.0, 0.1, -0.19), v(0.008, 0.016, 0.01), 0.002, q(), black); // front sight
-            rounded(&mut m, v(0.0, 0.1, 0.03), v(0.026, 0.016, 0.012), 0.003, q(), black); // rear sight
-            rounded(&mut m, v(0.0, 0.07, 0.055), v(0.014, 0.025, 0.014), 0.004, Quat::from_rotation_x(-0.4), black); // hammer
-            let mut mag = Mesh::default();
-            rounded(&mut mag, v(0.0, -0.04, 0.0), v(0.026, 0.1, 0.04), 0.006, Quat::from_rotation_x(0.25), darker(steel, 0.8));
-            WeaponModel {
-                body: m,
-                mag: Some(mag),
-                mag_pos: v(0.0, -0.01, 0.02),
-                muzzle: v(0.0, 0.065, -0.21),
-                support: Some(v(-0.015, -0.04, 0.03)),
-                eject: v(0.03, 0.08, -0.05),
+        WeaponKind::Shotgun => {
+            // Double-barreled super shotgun: side-by-side barrels, walnut stock.
+            let wood = srgb(0.46, 0.25, 0.11);
+            let blue_steel = srgb(0.17, 0.18, 0.22);
+            rounded(&mut m, v(0.0, 0.03, -0.04), v(0.07, 0.07, 0.16), 0.016, q(), srgb(0.5, 0.5, 0.52)); // engraved receiver
+            for x in [-0.019, 0.019] {
+                barrel_at(&mut m, x, 0.055, -0.12, -0.72, 0.019, blue_steel); // barrels
+                barrel_at(&mut m, x, 0.055, -0.715, -0.73, 0.021, black); // muzzles
             }
+            rounded(&mut m, v(0.0, 0.08, -0.42), v(0.012, 0.01, 0.6), 0.003, q(), darker(blue_steel, 0.8)); // rib
+            m.append(&Mesh::sphere(6, 4), Mat4::from_scale_rotation_translation(Vec3::splat(0.008), q(), v(0.0, 0.09, -0.71)), srgb(0.9, 0.85, 0.6)); // bead
+            rounded(&mut m, v(0.0, 0.02, -0.3), v(0.06, 0.045, 0.24), 0.014, q(), wood); // forend
+            rounded(&mut m, v(0.0, 0.075, 0.03), v(0.016, 0.03, 0.03), 0.005, Quat::from_rotation_x(-0.5), black); // top lever
+            for x in [-0.012, 0.012] {
+                rounded(&mut m, v(x, 0.065, 0.04), v(0.01, 0.026, 0.014), 0.003, Quat::from_rotation_x(-0.6), black); // hammers
+            }
+            rounded(&mut m, v(0.0, -0.035, 0.05), v(0.036, 0.09, 0.05), 0.013, Quat::from_rotation_x(0.45), wood); // wrist
+            tube(&mut m, v(0.0, -0.01, -0.01), v(0.0, -0.01, -0.09), 0.008, 0.008, blue_steel); // trigger guard
+            m.append(&Mesh::tapered_box(v(0.05, 0.3, 0.07), Vec2::new(0.052, 0.13), Vec2::new(0.0, -0.03)), Mat4::from_rotation_translation(Quat::from_rotation_x(1.45), v(0.0, -0.035, 0.24)), wood);
+            rounded(&mut m, v(0.0, -0.06, 0.39), v(0.056, 0.15, 0.02), 0.006, Quat::from_rotation_x(0.12), black); // recoil pad
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.055, -0.73), support: Some(v(0.0, -0.01, -0.3)), eject: v(0.0, 0.08, -0.08) }
         }
-        WeaponKind::Sniper => {
-            let green = srgb(0.30, 0.40, 0.24);
-            rounded(&mut m, v(0.0, 0.03, -0.15), v(0.06, 0.08, 0.5), 0.018, q(), green); // chassis
-            m.append(&Mesh::tapered_box(v(0.05, 0.36, 0.07), Vec2::new(0.05, 0.14), Vec2::ZERO), Mat4::from_rotation_translation(Quat::from_rotation_x(1.55), v(0.0, -0.005, 0.26)), green);
-            rounded(&mut m, v(0.0, 0.06, 0.24), v(0.042, 0.03, 0.18), 0.012, q(), darker(green, 0.8)); // cheek rest
-            rounded(&mut m, v(0.0, -0.05, 0.02), v(0.036, 0.1, 0.046), 0.012, Quat::from_rotation_x(0.35), darker(green, 0.7)); // grip
-            tube(&mut m, v(0.0, 0.05, -0.38), v(0.0, 0.05, -0.97), 0.016, 0.012, black); // fluted barrel
-            barrel(&mut m, 0.05, -0.95, -1.03, 0.021, black); // muzzle brake
-            barrel(&mut m, 0.125, -0.26, 0.03, 0.02, black); // scope tube
-            tube(&mut m, v(0.0, 0.125, -0.26), v(0.0, 0.125, -0.34), 0.02, 0.031, black); // objective bell
-            tube(&mut m, v(0.0, 0.125, 0.03), v(0.0, 0.125, 0.08), 0.02, 0.026, black); // eyepiece
-            barrel(&mut m, 0.125, -0.341, -0.345, 0.026, srgb(0.2, 0.35, 0.6)); // lens
-            tube(&mut m, v(0.0, 0.145, -0.12), v(0.0, 0.17, -0.12), 0.012, 0.012, black); // turret
-            tube(&mut m, v(0.02, 0.125, -0.12), v(0.04, 0.125, -0.12), 0.011, 0.011, black); // side turret
-            for z in [-0.2, -0.04] {
-                barrel(&mut m, 0.125, z - 0.012, z + 0.012, 0.025, darker(steel, 0.8)); // rings
-                rounded(&mut m, v(0.0, 0.092, z), v(0.026, 0.03, 0.022), 0.005, q(), black); // mounts
+        WeaponKind::Flak => {
+            // Flak cannon: fat barrel cluster, glowing ammo window, heat fins.
+            let iron = srgb(0.32, 0.27, 0.22);
+            let hot = srgb(1.0, 0.55, 0.15);
+            rounded(&mut m, v(0.0, 0.04, -0.06), v(0.12, 0.13, 0.36), 0.03, q(), iron); // breech block
+            rounded(&mut m, v(0.0, 0.04, -0.08), v(0.126, 0.04, 0.12), 0.01, q(), hot); // ammo window
+            barrel(&mut m, 0.05, -0.24, -0.52, 0.06, darker(iron, 0.8)); // barrel housing
+            for k in 0..4 {
+                let z = -0.27 - k as f32 * 0.06;
+                barrel(&mut m, 0.05, z - 0.008, z + 0.008, 0.075, darker(iron, 0.55)); // heat fins
             }
-            tube(&mut m, v(0.02, 0.065, 0.03), v(0.085, 0.065, 0.03), 0.006, 0.006, steel); // bolt handle
-            m.append(&Mesh::sphere(8, 5), Mat4::from_scale_rotation_translation(Vec3::splat(0.026), q(), v(0.088, 0.065, 0.03)), black); // knob
-            let mut mag = Mesh::default();
-            rounded(&mut mag, v(0.0, -0.03, 0.0), v(0.04, 0.06, 0.08), 0.008, q(), black);
-            WeaponModel {
-                body: m,
-                mag: Some(mag),
-                mag_pos: v(0.0, -0.01, -0.12),
-                muzzle: v(0.0, 0.05, -1.03),
-                support: Some(v(0.0, 0.0, -0.4)),
-                eject: v(0.035, 0.07, -0.05),
+            tube(&mut m, v(0.0, 0.05, -0.52), v(0.0, 0.05, -0.6), 0.06, 0.075, black); // flared muzzle
+            for a in [0.6f32, 2.2, 3.8, 5.4] {
+                let (y, x) = (0.05 + a.sin() * 0.032, a.cos() * 0.032);
+                barrel_at(&mut m, x, y, -0.585, -0.605, 0.016, srgb(0.03, 0.03, 0.03)); // bores
             }
+            barrel_at(&mut m, 0.0, 0.05, -0.59, -0.605, 0.013, hot); // glowing core
+            rounded(&mut m, v(0.0, 0.14, -0.08), v(0.03, 0.05, 0.16), 0.01, q(), black); // handle
+            rounded(&mut m, v(0.0, -0.06, 0.03), v(0.04, 0.11, 0.05), 0.014, Quat::from_rotation_x(0.3), black); // grip
+            rounded(&mut m, v(0.0, 0.03, 0.18), v(0.08, 0.1, 0.12), 0.025, q(), darker(iron, 0.7)); // rear block
+            for x in [-0.064, 0.064] {
+                tube(&mut m, v(x, 0.0, -0.2), v(x, 0.0, 0.1), 0.012, 0.012, srgb(0.5, 0.42, 0.25)); // side pipes
+            }
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.05, -0.6), support: Some(v(0.0, -0.02, -0.3)), eject: Vec3::ZERO }
+        }
+        WeaponKind::Railgun => {
+            // Railgun: twin rails with glowing coils along the length.
+            let body_c = srgb(0.24, 0.27, 0.25);
+            let glow = srgb(0.35, 1.0, 0.45);
+            rounded(&mut m, v(0.0, 0.04, -0.06), v(0.07, 0.1, 0.4), 0.02, q(), body_c); // body
+            rounded(&mut m, v(0.0, 0.05, 0.02), v(0.074, 0.03, 0.14), 0.008, q(), glow); // power cell window
+            for x in [-0.028, 0.028] {
+                rounded(&mut m, v(x, 0.05, -0.55), v(0.014, 0.05, 0.7), 0.005, q(), darker(body_c, 0.7)); // rails
+            }
+            barrel(&mut m, 0.05, -0.2, -0.9, 0.01, black); // core
+            for k in 0..9 {
+                let z = -0.26 - k as f32 * 0.07;
+                barrel(&mut m, 0.05, z - 0.01, z + 0.01, 0.034, glow); // coils
+            }
+            barrel(&mut m, 0.05, -0.88, -0.92, 0.04, darker(body_c, 0.6)); // muzzle cap
+            // Sight.
+            barrel(&mut m, 0.135, -0.18, 0.02, 0.016, black);
+            barrel(&mut m, 0.135, -0.181, -0.185, 0.018, srgb(0.2, 0.6, 0.3));
+            rounded(&mut m, v(0.0, 0.105, -0.08), v(0.02, 0.03, 0.04), 0.005, q(), black);
+            rounded(&mut m, v(0.0, -0.05, 0.03), v(0.036, 0.1, 0.046), 0.012, Quat::from_rotation_x(0.3), black); // grip
+            m.append(&Mesh::tapered_box(v(0.05, 0.24, 0.07), Vec2::new(0.05, 0.1), Vec2::ZERO), Mat4::from_rotation_translation(Quat::from_rotation_x(1.5), v(0.0, 0.0, 0.25)), body_c);
+            rounded(&mut m, v(0.0, -0.01, -0.3), v(0.034, 0.06, 0.06), 0.012, q(), black); // fore grip
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.05, -0.92), support: Some(v(0.0, -0.02, -0.3)), eject: Vec3::ZERO }
         }
         WeaponKind::Rocket => {
-            let olive = srgb(0.34, 0.36, 0.24);
-            barrel(&mut m, 0.07, 0.22, -0.6, 0.06, olive); // tube
-            tube(&mut m, v(0.0, 0.07, -0.6), v(0.0, 0.07, -0.66), 0.06, 0.072, black); // flared muzzle
-            tube(&mut m, v(0.0, 0.07, 0.22), v(0.0, 0.07, 0.27), 0.06, 0.068, black); // exhaust flare
-            tube(&mut m, v(0.0, 0.07, -0.64), v(0.0, 0.07, -0.69), 0.03, 0.0, srgb(0.7, 0.15, 0.1)); // rocket nose
-            for z in [-0.45, -0.25, -0.05] {
-                barrel(&mut m, 0.07, z - 0.01, z + 0.01, 0.064, darker(olive, 0.65)); // bands
+            // Three-barrel rotary launcher (right-click fires all three).
+            let olive = srgb(0.36, 0.34, 0.24);
+            rounded(&mut m, v(0.0, 0.06, 0.02), v(0.12, 0.12, 0.34), 0.03, q(), olive); // body
+            for k in 0..3 {
+                let a = k as f32 * std::f32::consts::TAU / 3.0 + 0.5;
+                let (y, x) = (0.07 + a.sin() * 0.045, a.cos() * 0.045);
+                barrel_at(&mut m, x, y, -0.14, -0.62, 0.032, darker(olive, 0.8)); // tubes
+                barrel_at(&mut m, x, y, -0.6, -0.64, 0.037, black); // muzzle rings
+                tube(&mut m, v(x, y, -0.6), v(x, y, -0.63), 0.02, 0.0, srgb(0.75, 0.18, 0.1)); // warheads
             }
-            rounded(&mut m, v(0.0, 0.145, -0.25), v(0.03, 0.04, 0.12), 0.008, q(), black); // sight
+            for z in [-0.25, -0.45] {
+                barrel(&mut m, 0.07, z - 0.012, z + 0.012, 0.09, darker(olive, 0.6)); // clamp rings
+            }
+            rounded(&mut m, v(0.0, 0.16, -0.12), v(0.03, 0.05, 0.14), 0.008, q(), black); // sight
+            rounded(&mut m, v(0.0, 0.18, -0.12), v(0.05, 0.012, 0.03), 0.004, q(), srgb(0.9, 0.2, 0.15)); // sight light
             rounded(&mut m, v(0.0, -0.04, 0.0), v(0.036, 0.1, 0.046), 0.012, Quat::from_rotation_x(0.25), black); // grip
-            rounded(&mut m, v(0.0, -0.01, -0.33), v(0.032, 0.08, 0.042), 0.01, q(), black); // front grip
-            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.07, -0.67), support: Some(v(0.0, -0.03, -0.33)), eject: Vec3::ZERO }
+            rounded(&mut m, v(0.0, -0.02, -0.33), v(0.032, 0.08, 0.042), 0.01, q(), black); // front grip
+            tube(&mut m, v(0.0, 0.07, 0.19), v(0.0, 0.07, 0.25), 0.07, 0.085, black); // exhaust
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.07, -0.65), support: Some(v(0.0, -0.03, -0.33)), eject: Vec3::ZERO }
         }
         WeaponKind::Grenade => {
             let brown = srgb(0.36, 0.26, 0.16);
@@ -393,17 +432,31 @@ pub fn weapon(kind: WeaponKind) -> WeaponModel {
             rounded(&mut m, v(0.0, -0.045, 0.02), v(0.036, 0.1, 0.046), 0.012, Quat::from_rotation_x(0.3), black); // grip
             WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.06, -0.22), support: None, eject: Vec3::ZERO }
         }
-        WeaponKind::Knife => {
-            let blade = srgb(0.78, 0.79, 0.82);
-            barrel(&mut m, 0.0, 0.08, -0.03, 0.015, srgb(0.12, 0.12, 0.12)); // handle
-            for z in [0.05, 0.02, -0.01] {
-                barrel(&mut m, 0.0, z - 0.004, z + 0.004, 0.017, srgb(0.2, 0.2, 0.2)); // grip rings
+        WeaponKind::Hammer => {
+            // Impact hammer: a pneumatic piston with a heavy striking plate.
+            let yellow = srgb(0.78, 0.6, 0.12);
+            let hazard = srgb(0.1, 0.1, 0.1);
+            rounded(&mut m, v(0.0, 0.03, -0.08), v(0.09, 0.1, 0.24), 0.025, q(), yellow); // motor housing
+            for k in 0..3 {
+                let z = -0.02 - k as f32 * 0.06;
+                rounded(&mut m, v(0.0, 0.03, z), v(0.094, 0.104, 0.02), 0.006, q(), hazard); // hazard stripes
             }
-            tube(&mut m, v(0.0, 0.0, 0.08), v(0.0, 0.0, 0.095), 0.018, 0.012, steel); // pommel
-            rounded(&mut m, v(0.0, 0.0, -0.04), v(0.016, 0.062, 0.012), 0.004, q(), steel); // guard
-            m.append(&Mesh::tapered_box(v(0.008, 0.18, 0.04), Vec2::new(0.003, 0.006), Vec2::new(0.0, 0.012)), Mat4::from_rotation_translation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2), v(0.0, 0.0, -0.135)), blade);
-            rounded(&mut m, v(0.0, 0.016, -0.12), v(0.009, 0.006, 0.15), 0.002, q(), darker(blade, 0.8)); // spine
-            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.0, -0.23), support: None, eject: Vec3::ZERO }
+            barrel(&mut m, 0.03, -0.2, -0.4, 0.04, steel); // cylinder
+            barrel(&mut m, 0.03, -0.4, -0.5, 0.022, srgb(0.7, 0.72, 0.75)); // piston rod
+            for x in [-0.045, 0.045] {
+                barrel_at(&mut m, x, 0.075, -0.18, -0.44, 0.008, black); // hydraulic lines
+            }
+            tube(&mut m, v(0.0, 0.03, -0.5), v(0.0, 0.03, -0.54), 0.05, 0.09, darker(steel, 0.8)); // plate bell
+            barrel(&mut m, 0.03, -0.54, -0.58, 0.09, srgb(0.5, 0.5, 0.53)); // striking plate
+            for a in 0..6 {
+                let a = a as f32 * std::f32::consts::TAU / 6.0;
+                let (y, x) = (0.03 + a.sin() * 0.065, a.cos() * 0.065);
+                m.append(&Mesh::sphere(6, 4), Mat4::from_scale_rotation_translation(Vec3::splat(0.009), q(), v(x, y, -0.585)), black); // studs
+            }
+            rounded(&mut m, v(0.0, -0.05, 0.02), v(0.04, 0.11, 0.05), 0.014, Quat::from_rotation_x(0.3), black); // grip
+            rounded(&mut m, v(0.0, 0.12, -0.1), v(0.03, 0.03, 0.16), 0.01, q(), black); // top handle
+            rounded(&mut m, v(0.0, 0.03, 0.07), v(0.06, 0.08, 0.06), 0.015, q(), darker(yellow, 0.6)); // tank
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.03, -0.58), support: Some(v(0.0, 0.1, -0.1)), eject: Vec3::ZERO }
         }
     }
 }

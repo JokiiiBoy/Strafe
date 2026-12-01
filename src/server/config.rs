@@ -27,7 +27,7 @@ use crate::shared::rules::GameMode;
 /// What players spawn with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Loadout {
-    /// Knife, Deagle, AK and translocator; power weapons are map pickups.
+    /// Impact hammer, machinegun and translocator; everything else is a map pickup.
     Arena,
     /// Every weapon, always (no weapon pickups).
     All,

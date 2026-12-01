@@ -21,7 +21,7 @@ use crate::shared::map::ItemKind;
 use crate::shared::projectile::{advance, translocate_destination, ProjState};
 use crate::shared::protocol::NetProjectile;
 use crate::shared::weapons::ProjectileKind;
-use crate::shared::weapons::{current_spread, recoil_offset, AltMode, FireMode, WeaponKind};
+use crate::shared::weapons::{current_spread, recoil_offset, spread_dirs, AltMode, FireMode, WeaponKind};
 use crate::shared::{DEFAULT_PORT, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, UNITS_PER_METER};
 use hud::{color_for, HudState, HudView, KillFeedEntry};
 use menu::{Menu, MenuAction};
@@ -115,6 +115,7 @@ pub struct ClientGame {
     reload_latch: bool,
     select_latch: u8,
     last_weapon: WeaponKind,
+    hammer_charging: bool,
 
     // prediction
     seq: u32,
@@ -196,7 +197,8 @@ impl ClientGame {
             alt_latch: false,
             reload_latch: false,
             select_latch: 0,
-            last_weapon: WeaponKind::Pistol,
+            last_weapon: WeaponKind::Machinegun,
+            hammer_charging: false,
             seq: 0,
             tick_acc: 0.0,
             pending: VecDeque::new(),
@@ -473,7 +475,7 @@ impl ClientGame {
         let was_alive = self.pred.alive;
         if server_state.alive && server_state.health < self.last_health && was_alive {
             self.hud.damage_flash = 1.0;
-            ctx.audio.play(&self.sounds.hurt, 0.6);
+            ctx.audio.play(self.sounds.hurt.get(), 0.6);
         }
         self.last_health = server_state.health;
 
@@ -560,19 +562,44 @@ impl ClientGame {
                 if shooter == self.my_id {
                     return; // predicted locally
                 }
-                ctx.audio.play_at(self.weapon_sound(weapon), from, 1.0);
+                ctx.audio.play_at(self.sounds.fire(weapon, false), from, 1.0);
                 let remote = self.remote(shooter);
                 if let Some(v) = self.visuals.as_mut() {
                     let muzzle = remote.map_or(from, |r| v.remote_muzzle(shooter, &r.pose(true)));
                     if let Some(r) = remote {
                         v.on_remote_shot(ctx, shooter, &r.pose(true));
                     }
-                    if matches!(weapon, WeaponKind::Shock | WeaponKind::Lightning) {
-                        v.beam(ctx, muzzle, to, weapon);
-                    } else if weapon != WeaponKind::Knife {
-                        v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
-                        v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z));
+                    match weapon {
+                        WeaponKind::Shock | WeaponKind::Lightning | WeaponKind::Railgun => v.beam(ctx, muzzle, to, weapon),
+                        WeaponKind::Hammer => {
+                            if !impacts.is_empty() || to.distance(from) < weapon.def().range - 0.01 {
+                                v.hammer_blast(ctx, to);
+                            }
+                        }
+                        _ => {
+                            v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
+                            v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z));
+                        }
                     }
+                    if weapon != WeaponKind::Hammer {
+                        for (p, n) in impacts {
+                            v.impact(ctx, p, n);
+                        }
+                    }
+                }
+            }
+            GameEvent::Pellets { shooter, weapon, from, ends, impacts } => {
+                if shooter == self.my_id {
+                    return; // predicted locally
+                }
+                ctx.audio.play_at(self.sounds.fire(weapon, false), from, 1.0);
+                let remote = self.remote(shooter);
+                if let Some(v) = self.visuals.as_mut() {
+                    let muzzle = remote.map_or(from, |r| v.remote_muzzle(shooter, &r.pose(true)));
+                    if let Some(r) = remote {
+                        v.on_remote_shot(ctx, shooter, &r.pose(true));
+                    }
+                    v.pellets(ctx, muzzle, &ends);
                     for (p, n) in impacts {
                         v.impact(ctx, p, n);
                     }
@@ -585,7 +612,7 @@ impl ClientGame {
                 victim_id: 0,
                 killer_color: [1.0; 3],
                 victim_color: [1.0; 3],
-                weapon: WeaponKind::Knife,
+                weapon: WeaponKind::Hammer,
                 tricks: 0,
                 info: Some(text),
                 age: 0.0,
@@ -595,7 +622,12 @@ impl ClientGame {
                 if let Some(up) = self.items_up.get_mut(item as usize) {
                     *up = false;
                 }
-                ctx.audio.play_at(&self.sounds.pickup, it.pos, if player == self.my_id { 0.8 } else { 0.5 });
+                let snd = match it.kind {
+                    ItemKind::Weapon(_) => &self.sounds.pickup_weapon,
+                    ItemKind::Health => &self.sounds.pickup_health,
+                    ItemKind::Mega => &self.sounds.pickup_mega,
+                };
+                ctx.audio.play_at(snd, it.pos, if player == self.my_id { 0.8 } else { 0.5 });
                 if player == self.my_id {
                     self.push_info(format!("You got the {}", it.kind.name()), [1.0, 0.8, 0.3]);
                 }
@@ -615,7 +647,7 @@ impl ClientGame {
                     victim_id: from,
                     killer_color: color,
                     victim_color: color,
-                    weapon: WeaponKind::Knife,
+                    weapon: WeaponKind::Hammer,
                     tricks: 0,
                     info: Some(format!("{prefix} {text}")),
                     age: -4.0,
@@ -640,17 +672,15 @@ impl ClientGame {
                     victim_id: victim,
                     killer_color: color,
                     victim_color: color,
-                    weapon: WeaponKind::Knife,
+                    weapon: WeaponKind::Hammer,
                     tricks: 0,
                     info: Some(format!("burned in the {cause}")),
                     age: 0.0,
                 });
             }
             GameEvent::Explosion { pos, radius, combo } => {
-                ctx.audio.play_at(&self.sounds.explosion, pos, if combo { 1.6 } else { 1.2 });
-                if combo {
-                    ctx.audio.play_at(&self.sounds.teleport, pos, 0.8);
-                }
+                let snd = if combo { &self.sounds.combo } else { self.sounds.explosion.get() };
+                ctx.audio.play_at(snd, pos, if combo { 1.6 } else { 1.2 });
                 if let Some(v) = self.visuals.as_mut() {
                     v.explosion(ctx, pos, radius, combo);
                 }
@@ -675,7 +705,7 @@ impl ClientGame {
                 }
                 let remote = self.remote(shooter);
                 let at = remote.map_or(ctx.camera.position, |r| r.pos + Vec3::Y * 1.4);
-                ctx.audio.play_at(self.fire_sound(weapon, alt), at, 1.0);
+                ctx.audio.play_at(self.sounds.fire(weapon, alt), at, 1.0);
                 if let (Some(r), Some(v)) = (remote, self.visuals.as_mut()) {
                     let muzzle = v.remote_muzzle(shooter, &r.pose(true));
                     v.on_remote_shot(ctx, shooter, &r.pose(true));
@@ -693,7 +723,7 @@ impl ClientGame {
                     t => format!("{} WINS THE ROUND", t.name()),
                 };
                 if winner != Team::None {
-                    ctx.audio.play(if winner == self.my_team() { &self.sounds.kill } else { &self.sounds.hurt }, 0.6);
+                    ctx.audio.play(if winner == self.my_team() { &self.sounds.kill } else { self.sounds.hurt.get() }, 0.6);
                 }
                 self.hud.banner = Some((text, 4.0));
             }
@@ -716,33 +746,11 @@ impl ClientGame {
             victim_id: 0,
             killer_color: [1.0; 3],
             victim_color: [1.0; 3],
-            weapon: WeaponKind::Knife,
+            weapon: WeaponKind::Hammer,
             tricks: 0,
             info: Some(text),
             age: -2.0,
         });
-    }
-
-    fn weapon_sound(&self, w: WeaponKind) -> &Sound {
-        match w {
-            WeaponKind::Rifle => &self.sounds.rifle,
-            WeaponKind::Pistol => &self.sounds.pistol,
-            WeaponKind::Sniper => &self.sounds.sniper,
-            WeaponKind::Knife => &self.sounds.knife,
-            WeaponKind::Rocket => &self.sounds.rocket,
-            WeaponKind::Grenade => &self.sounds.grenade,
-            WeaponKind::Shock => &self.sounds.shock,
-            WeaponKind::Lightning => &self.sounds.lightning,
-            WeaponKind::Translocator => &self.sounds.transloc,
-        }
-    }
-
-    fn fire_sound(&self, w: WeaponKind, alt: bool) -> &Sound {
-        if alt && w == WeaponKind::Shock {
-            &self.sounds.shock_ball
-        } else {
-            self.weapon_sound(w)
-        }
     }
 
     // ---------------------------------------------------------------- input
@@ -837,7 +845,7 @@ impl ClientGame {
                 self.select_latch = slot;
             }
         }
-        if input.key_pressed(KeyCode::KeyT) {
+        if input.key_pressed(KeyCode::KeyT) || input.key_pressed(KeyCode::Digit0) {
             self.select_latch = WeaponKind::Translocator.slot();
         }
         if input.key_pressed(KeyCode::KeyQ) {
@@ -931,27 +939,42 @@ impl ClientGame {
     }
 
     fn on_local_events(&mut self, ctx: &mut Context, map: &Map, ev: SimEvents, cmd: &UserCmd) {
+        // Impact hammer wind-up.
+        let charging = self.pred.weapon.charge > 0.0;
+        if charging && !self.hammer_charging {
+            ctx.audio.play(&self.sounds.hammer_charge, 0.45);
+        }
+        self.hammer_charging = charging;
         if let Some(shot) = ev.weapon.shot {
             let def = shot.weapon.def();
-            ctx.audio.play(self.fire_sound(shot.weapon, shot.alt), if shot.weapon == WeaponKind::Knife { 0.6 } else { 0.55 });
+            ctx.audio.play(self.sounds.fire(shot.weapon, shot.alt), 0.55);
             self.anim.kick = 1.0;
             self.punch += def.recoil * 0.6;
             self.inspect_t = None;
             match shot.weapon {
-                WeaponKind::Knife => self.slash_t = Some(0.0),
-                WeaponKind::Sniper => self.bolt_t = Some(0.0),
+                WeaponKind::Hammer => self.slash_t = Some(0.0),
+                WeaponKind::Railgun | WeaponKind::Shotgun => self.bolt_t = Some(0.0),
                 _ => {}
             }
             let cam = view_rotation(self.yaw, self.pitch);
             if let Some(v) = self.visuals.as_mut() {
                 v.local_shell(ctx, self.pred.mv.eye(), cam, shot.weapon);
             }
-            let projectile = shot.alt || !matches!(def.fire, FireMode::Hitscan);
-            let rot = view_rotation(self.yaw, self.pitch);
+            let rot = cam;
+            let muzzle = self.visuals.as_ref().map_or(shot.origin, |v| self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon));
+            let team = self.my_team();
+            // Nearest enemy (as we see them) along a ray.
+            let enemy_dist = |remotes: &[Remote], dir: Vec3| {
+                remotes
+                    .iter()
+                    .filter(|r| r.alive && (team == Team::None || r.team != team))
+                    .filter_map(|r| ray_player(shot.origin, dir, r.pos, r.ducked).map(|(d, _)| d))
+                    .fold(f32::INFINITY, f32::min)
+            };
             // Predict our own projectiles and translocator teleports.
             let launched = match (shot.alt, def.fire, def.alt) {
-                (true, _, AltMode::Projectile(kind, _)) => Some(kind),
-                (false, FireMode::Projectile(kind), _) => Some(kind),
+                (true, _, AltMode::Projectiles { kind, count, spread, fan, .. }) => Some((kind, count, spread, fan)),
+                (false, FireMode::Projectiles { kind, count, spread, fan }, _) => Some((kind, count, spread, fan)),
                 (false, FireMode::Translocate, _) => {
                     let ahead = ((self.clock - self.projectiles_at) as f32).clamp(0.0, 0.1);
                     let disc = self
@@ -975,54 +998,70 @@ impl ClientGame {
                             }
                             None
                         }
-                        None => Some(ProjectileKind::TransDisc),
+                        None => Some((ProjectileKind::TransDisc, 1, 0.0, false)),
                     }
                 }
                 _ => None,
             };
-            if let Some(kind) = launched {
-                self.fakes.retain(|(_, f)| !(kind == ProjectileKind::TransDisc && f.kind == kind));
-                self.next_fake = self.next_fake.wrapping_add(1);
-                self.fakes.push((0xF000 | (self.next_fake & 0x0FFF), ProjState::launch(kind, shot.origin, shot.dir)));
-            }
-            if projectile && !matches!(def.alt, AltMode::Recall if shot.alt) {
-                // Rockets, grenades, shock balls and discs appear from the server; flash now.
+            if let Some((kind, count, spread, fan)) = launched {
+                if kind == ProjectileKind::TransDisc {
+                    self.fakes.retain(|(_, f)| f.kind != kind);
+                }
+                for dir in spread_dirs(shot.dir, count, spread, fan, shot.seed) {
+                    self.next_fake = self.next_fake.wrapping_add(1);
+                    self.fakes.push((0xF000 | (self.next_fake & 0x0FFF), ProjState::launch(kind, shot.origin, dir)));
+                }
                 if let Some(v) = self.visuals.as_mut() {
-                    let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
                     if shot.weapon != WeaponKind::Translocator {
                         v.muzzle_flash(ctx, muzzle, shot.dir);
                     }
                 }
-            } else if matches!(shot.weapon, WeaponKind::Shock | WeaponKind::Lightning) && !shot.alt {
-                let path = trace_bullet(&map.world, shot.origin, shot.dir, def);
-                let mut end_dist = path.stop;
-                let team = self.my_team();
-                for r in self.remotes.iter().filter(|r| r.alive && (team == Team::None || r.team != team)) {
-                    if let Some((d, _)) = ray_player(shot.origin, shot.dir, r.pos, r.ducked) {
-                        end_dist = end_dist.min(d);
+            } else if shot.alt {
+                // Zoom or recall: nothing to draw.
+            } else if def.fire == FireMode::Melee {
+                let tr = map.world.trace_ray(shot.origin, shot.origin + shot.dir * def.range);
+                let wall = if tr.hit() { tr.fraction * def.range } else { def.range };
+                let d = enemy_dist(&self.remotes, shot.dir).min(wall);
+                if d < def.range {
+                    if let Some(v) = self.visuals.as_mut() {
+                        v.hammer_blast(ctx, shot.origin + shot.dir * (d - 0.05));
                     }
+                    self.punch += 0.02 + shot.power * 0.04;
+                }
+            } else if let FireMode::Pellets { count, spread } = def.fire {
+                let mut ends = Vec::new();
+                let mut marks = Vec::new();
+                for dir in spread_dirs(shot.dir, count, spread, false, shot.seed) {
+                    let path = trace_bullet(&map.world, shot.origin, dir, def);
+                    let d = enemy_dist(&self.remotes, dir).min(path.stop);
+                    ends.push(shot.origin + dir * d);
+                    marks.extend(path.impacts.first().copied().filter(|(p, _)| p.distance(shot.origin) <= d + 0.01));
                 }
                 if let Some(v) = self.visuals.as_mut() {
-                    let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
-                    v.beam(ctx, muzzle, shot.origin + shot.dir * end_dist, shot.weapon);
+                    v.pellets(ctx, muzzle, &ends);
+                    for (p, n) in marks {
+                        v.impact(ctx, p, n);
+                    }
                 }
-            } else if shot.weapon != WeaponKind::Knife {
+            } else {
                 let path = trace_bullet(&map.world, shot.origin, shot.dir, def);
                 let mut end_dist = path.stop;
-                let team = self.my_team();
-                for r in self.remotes.iter().filter(|r| r.alive && (team == Team::None || r.team != team)) {
-                    if let Some((d, _)) = ray_player(shot.origin, shot.dir, r.pos, r.ducked) {
-                        if d < end_dist && !def.penetrates_players {
-                            end_dist = d;
+                if !def.penetrates_players {
+                    end_dist = end_dist.min(enemy_dist(&self.remotes, shot.dir));
+                }
+                if let Some(v) = self.visuals.as_mut() {
+                    let to = shot.origin + shot.dir * end_dist;
+                    match shot.weapon {
+                        WeaponKind::Shock | WeaponKind::Lightning | WeaponKind::Railgun => v.beam(ctx, muzzle, to, shot.weapon),
+                        _ => {
+                            v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.9, 0.6));
+                            v.muzzle_flash(ctx, muzzle, shot.dir);
                         }
                     }
-                }
-                if let Some(v) = self.visuals.as_mut() {
-                    let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
-                    v.tracer(ctx, muzzle, shot.origin + shot.dir * end_dist, Vec3::new(1.0, 0.9, 0.6));
-                    v.muzzle_flash(ctx, muzzle, shot.dir);
-                    for (p, n) in path.impacts.iter().filter(|(p, _)| p.distance(shot.origin) <= end_dist + 0.01) {
-                        v.impact(ctx, *p, *n);
+                    if shot.weapon != WeaponKind::Lightning {
+                        for (p, n) in path.impacts.iter().filter(|(p, _)| p.distance(shot.origin) <= end_dist + 0.01) {
+                            v.impact(ctx, *p, *n);
+                        }
                     }
                 }
             }
@@ -1040,7 +1079,8 @@ impl ClientGame {
             ctx.audio.play(&self.sounds.scope, 0.4);
         }
         if ev.mv.jumped {
-            ctx.audio.play(&self.sounds.step, 0.3);
+            ctx.audio.play(&self.sounds.jump, 0.35);
+            ctx.audio.play(self.sounds.step.get(), 0.25);
             let speed = self.pred.mv.horizontal_speed();
             self.hud.speed_color = if self.jump_speed == 0.0 { 0.0 } else if speed > self.jump_speed + 0.01 { 1.0 } else { -1.0 };
             self.jump_speed = speed;
@@ -1059,7 +1099,7 @@ impl ClientGame {
                 self.step_dist += speed * TICK_DT;
                 if self.step_dist > 2.0 {
                     self.step_dist = 0.0;
-                    ctx.audio.play(&self.sounds.step, 0.25);
+                    ctx.audio.play(self.sounds.step.get(), 0.25);
                 }
             }
         }
@@ -1215,7 +1255,7 @@ impl ClientGame {
                 *acc += speed * dt;
                 if *acc > 2.0 {
                     *acc = 0.0;
-                    ctx.audio.play_at(&self.sounds.step, r.pos, 0.6);
+                    ctx.audio.play_at(self.sounds.step.get(), r.pos, 0.6);
                 }
             }
         }
@@ -1252,8 +1292,10 @@ impl ClientGame {
                 None => 0.0,
             }
         };
-        self.anim.slash = advance(&mut self.slash_t, 0.3, 0.0);
-        self.anim.bolt = advance(&mut self.bolt_t, 0.7, 0.35);
+        self.anim.slash = advance(&mut self.slash_t, 0.25, 0.0);
+        self.anim.bolt = advance(&mut self.bolt_t, 0.45, 0.0);
+        self.anim.charge = w.charge / crate::shared::weapons::HAMMER_CHARGE;
+        self.anim.time = self.clock as f32;
         self.anim.inspect = advance(&mut self.inspect_t, 2.2, 0.0);
         let visible = self.pred.alive && w.zoom == 0;
         let anim = self.anim;
@@ -1313,6 +1355,7 @@ impl ClientGame {
             mag: w.mags[w.current.index()],
             reserve: w.reserves[w.current.index()],
             reloading: w.reload > 0.0,
+            inventory: w,
             zoom: w.zoom,
             spread_px,
             speed_ups: self.pred.mv.horizontal_speed() * UNITS_PER_METER,
@@ -1348,13 +1391,13 @@ impl ClientGame {
         let Some(v) = self.visuals.as_mut() else { return };
         let poses: [(&str, f32, bool, bool, bool, bool, WeaponKind); 7] = [
             // name, speed, ducked, on_ground, alive, reloading, weapon
-            ("idle", 0.0, false, true, true, false, WeaponKind::Rifle),
-            ("run", 6.0, false, true, true, false, WeaponKind::Rifle),
-            ("strafe", 5.0, false, true, true, false, WeaponKind::Sniper),
-            ("crouch", 1.5, true, true, true, false, WeaponKind::Pistol),
-            ("jump", 6.0, false, false, true, false, WeaponKind::Knife),
-            ("reload", 0.0, false, true, true, true, WeaponKind::Rifle),
-            ("dead", 0.0, false, true, false, false, WeaponKind::Rifle),
+            ("idle", 0.0, false, true, true, false, WeaponKind::Machinegun),
+            ("run", 6.0, false, true, true, false, WeaponKind::Flak),
+            ("strafe", 5.0, false, true, true, false, WeaponKind::Railgun),
+            ("crouch", 1.5, true, true, true, false, WeaponKind::Shotgun),
+            ("jump", 6.0, false, false, true, false, WeaponKind::Hammer),
+            ("reload", 0.0, false, true, true, true, WeaponKind::Rocket),
+            ("dead", 0.0, false, true, false, false, WeaponKind::Machinegun),
         ];
         let outfits = [Outfit::Red, Outfit::Blue, outfit_from_rgb(player_color(4))];
         for (row, outfit) in outfits.iter().enumerate() {
@@ -1383,10 +1426,12 @@ impl ClientGame {
             }
         }
         // Weapon rack: every gun, slowly turning, in front of the lineup.
+        // Two rows of five, side-on, gently swaying.
         for (k, w) in WeaponKind::ALL.into_iter().enumerate() {
-            let at = Transform::from_xyz(k as f32 * 1.1 - 4.4, 1.3, -4.5)
-                .with_rotation(Quat::from_rotation_y(t * 0.5 + k as f32) * Quat::from_rotation_x(0.15))
-                .with_uniform_scale(1.4);
+            let (col, row) = ((k % 5) as f32, (k / 5) as f32);
+            let at = Transform::from_xyz(3.2 - col * 1.6, 1.9 - row * 0.75, -12.0)
+                .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 + (t * 0.6 + k as f32).sin() * 0.3))
+                .with_uniform_scale(1.3);
             v.display_weapon(ctx, k as u32, w, at, true);
         }
         // Pickups row.
@@ -1396,7 +1441,7 @@ impl ClientGame {
         }
         let target = match focus {
             Some(9) => Vec3::new(0.0, 0.8, -7.0),
-            Some(8) => Vec3::new(0.0, 1.3, -4.5),
+            Some(8) => Vec3::new(0.0, 1.5, -12.0),
             Some(col) => Vec3::new(col as f32 * 1.6 - 4.8, 0.9, -2.0),
             None => Vec3::new(0.0, 0.9, 0.0),
         };
@@ -1532,7 +1577,10 @@ impl Game for ClientGame {
                     *focus = None;
                 }
                 if i.key_pressed(KeyCode::Digit8) {
+                    // Front view of the weapon rack.
                     *focus = Some(8);
+                    *orbit = 0.0;
+                    *dist = 5.0;
                 }
                 if i.key_pressed(KeyCode::Digit9) {
                     *focus = Some(9);

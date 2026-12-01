@@ -19,7 +19,7 @@
 //! sunlight intensity                  # sun strength (0 = none)
 //! sky texture_name                    # scrolling cloud sky
 //! fog r g b density
-//! item  kind x y z                    # pickup: rocket grenade shock lightning awp health mega
+//! item  kind x y z                    # pickup: shotgun flak rocket grenade shock lightning rail mg health mega
 //! ```
 
 use rust_engine::collision::{Axis, Brush, CollisionWorld};
@@ -63,9 +63,10 @@ impl ItemKind {
             "grenade" | "grenades" => ItemKind::Weapon(WeaponKind::Grenade),
             "shock" => ItemKind::Weapon(WeaponKind::Shock),
             "lightning" => ItemKind::Weapon(WeaponKind::Lightning),
-            "awp" | "sniper" => ItemKind::Weapon(WeaponKind::Sniper),
-            "ak" | "rifle" => ItemKind::Weapon(WeaponKind::Rifle),
-            "deagle" | "pistol" => ItemKind::Weapon(WeaponKind::Pistol),
+            "rail" | "railgun" | "awp" | "sniper" => ItemKind::Weapon(WeaponKind::Railgun),
+            "shotgun" | "ssg" => ItemKind::Weapon(WeaponKind::Shotgun),
+            "flak" => ItemKind::Weapon(WeaponKind::Flak),
+            "mg" | "machinegun" | "ak" | "rifle" | "deagle" | "pistol" => ItemKind::Weapon(WeaponKind::Machinegun),
             "health" => ItemKind::Health,
             "mega" => ItemKind::Mega,
             _ => return None,
@@ -305,6 +306,21 @@ mod tests {
             assert!(!map.world.box_overlaps(center, half), "spawn {pos} is inside geometry");
             // There's floor below each spawn.
             assert!(map.world.trace_ray(*pos + Vec3::Y * 0.1, *pos - Vec3::Y * 3.0).hit(), "spawn {pos} has no floor");
+        }
+    }
+
+    #[test]
+    fn every_weapon_pickup_is_reachable() {
+        let map = Map::parse(DEFAULT_MAP).unwrap();
+        for it in &map.items {
+            let center = it.pos + Vec3::Y * 0.6;
+            assert!(!map.world.box_overlaps(center, Vec3::splat(0.4)), "{:?} at {} is inside geometry", it.kind, it.pos);
+            assert!(map.world.trace_ray(it.pos + Vec3::Y * 0.1, it.pos - Vec3::Y * 3.0).hit(), "{:?} at {} floats", it.kind, it.pos);
+        }
+        // Every weapon except the spawn loadout can be found on the map.
+        let spawn = crate::shared::weapons::WeaponState::arena_loadout();
+        for w in crate::shared::weapons::WeaponKind::ALL.into_iter().filter(|w| !spawn.owns(*w)) {
+            assert!(map.items.iter().any(|it| it.kind == ItemKind::Weapon(w)), "no {w:?} pickup");
         }
     }
 }
