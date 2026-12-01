@@ -2,7 +2,7 @@
 
 A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf, crouch-jumps), **CS-style gunplay** and **trickshot scoring**. Play deathmatch, team deathmatch or team elimination rounds against friends or bots, on your own servers.
 
-Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), a separate repository pulled in as a git dependency.
+Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), the open-source engine (MIT) that anyone can use for their own games. STRAFE itself is a separate, private project that pulls the engine in as a git dependency.
 
 ![Team rounds](docs/rounds.png)
 
@@ -16,7 +16,7 @@ git clone git@github.com:JokiiiBoy/Strafe.git && cd Strafe
 cargo run --release
 ```
 
-Rust-Engine is private, so cargo fetches it with your own git credentials (`.cargo/config.toml` enables `git-fetch-with-cli`). If `git clone https://github.com/JokiiiBoy/Rust-Engine` works for you, the build will too.
+Cargo downloads Rust-Engine automatically from its public repository. The first build takes a few minutes.
 
 The game opens to the **main menu**:
 
@@ -94,6 +94,7 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | Ctrl / C | crouch (crouch in the air to reach higher ledges) |
 | Shift | walk (silent footsteps) |
 | Left mouse | shoot (spectating: next player) |
+| F | inspect weapon |
 | Right mouse | scope (AWP: two zoom levels) |
 | 1 / 2 / 3 / 4 | AK-47 / Deagle / Knife / AWP |
 | Q | last weapon |
@@ -102,6 +103,38 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | M | switch team |
 | Esc | menu: resume, team, settings, disconnect |
 | F11 | fullscreen |
+
+## Models and animation
+
+![Characters](docs/models.png)
+
+Everything is built procedurally from colored primitives (no asset files), using the engine's vertex colors so each body part is a single mesh.
+
+- **Team outfits**
+  - Red raiders: jacket, leather chest straps, backpack, beanie and bandana.
+  - Blue operators: plate carrier with magazine pouches, knee pads, helmet with goggles and team patches.
+  - Deathmatch players: their own color on shirt and cap.
+- **Animation**: legs use inverse kinematics, so feet step in the direction a player actually moves. You can see enemies strafe, knees bend when crouching, and legs tuck in the air.
+  - Arms grip the gun at the pistol grip and handguard, and follow where the player aims.
+  - Players breathe, lean into strafes, dip on landing, kick back when firing, and lower the gun when switching.
+  - On a reload the left hand pulls the magazine out and slaps a new one in.
+  - Deaths fall away from the killer, knees buckling first.
+- **Guns**
+  - AK-47 with wood furniture and a curved magazine.
+  - Deagle with a chrome slide.
+  - AWP with a scope, bolt and muzzle brake.
+  - Knife with a tapered blade.
+  - The same models are used in first and third person.
+- **First person**: your arms in your team's outfit hold the gun.
+  - The magazine visibly drops out and returns during reloads.
+  - The knife slashes in an arc.
+  - The AWP cycles its bolt after each shot.
+  - **F** inspects your weapon.
+- **Effects**: brass shell casings eject and bounce off the level, impacts leave bullet holes with sparks and dust puffs, muzzle flashes are star-shaped with light, and hits spray blood.
+
+![First person](docs/firstperson.png)
+
+Want a closer look? `cargo run --release -- --showcase` opens a model viewer with every outfit in every pose (arrow keys orbit and zoom, 1–7 focus a pose).
 
 ## Movement
 
@@ -196,7 +229,8 @@ src/
     ├── menu.rs        main menu, host screen, server browser
     ├── widgets.rs     buttons / text fields / steppers
     ├── settings.rs    saved player settings
-    ├── visuals.rs     map meshes, animated player models, first-person gun, effects
+    ├── models.rs      procedural character and weapon models, IK helpers
+    ├── visuals.rs     animation rig, player models, first-person arms and gun, effects
     ├── hud.rs         crosshair, scope, kill feed, team scores, scoreboard
     └── sounds.rs      synthesized sound effects
 deploy/                server.cfg, systemd service, install script, Dockerfile

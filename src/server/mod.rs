@@ -933,6 +933,7 @@ impl Server {
                 ping: p.ping,
                 bot: p.bot.is_some(),
                 team: p.team,
+                reloading: p.state.weapon.reload > 0.0,
             })
             .collect();
         let round = RoundInfo {

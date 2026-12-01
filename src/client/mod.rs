@@ -2,6 +2,7 @@
 
 mod hud;
 mod menu;
+mod models;
 mod settings;
 mod sounds;
 mod visuals;
@@ -26,7 +27,8 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use visuals::{muzzle_offset, view_rotation, PlayerPose, Visuals, VmAnim};
+use models::{outfit_from_rgb, Outfit};
+use visuals::{player_color, view_rotation, PlayerPose, Visuals, VmAnim};
 use widgets::{Gui, ACCENT};
 
 /// How far behind the server remote players are drawn.
@@ -35,12 +37,15 @@ const INTERP_DELAY: f64 = 0.1;
 /// What to do right after startup.
 pub enum Startup {
     Menu,
+    /// Model viewer: every outfit in every animation pose.
+    Showcase,
     Host(ServerConfig),
     Connect { addr: SocketAddr, password: String },
 }
 
 enum Phase {
     Menu,
+    Showcase { t: f32, orbit: f32, dist: f32, focus: Option<usize> },
     Connecting { addr: SocketAddr, password: String, elapsed: f32, resend: f32 },
     Playing,
 }
@@ -57,6 +62,7 @@ struct Remote {
     on_ground: bool,
     weapon: WeaponKind,
     team: Team,
+    reloading: bool,
 }
 
 impl Remote {
@@ -70,6 +76,7 @@ impl Remote {
             on_ground: self.on_ground,
             alive: self.alive,
             weapon: self.weapon,
+            reloading: self.reloading,
             visible,
         }
     }
@@ -99,6 +106,7 @@ pub struct ClientGame {
     jump_latch: bool,
     attack_latch: bool,
     alt_latch: bool,
+    reload_latch: bool,
     select_latch: u8,
     last_weapon: WeaponKind,
 
@@ -136,6 +144,9 @@ pub struct ClientGame {
     anim: VmAnim,
     punch: f32,
     menu_orbit: f32,
+    slash_t: Option<f32>,
+    bolt_t: Option<f32>,
+    inspect_t: Option<f32>,
 }
 
 impl ClientGame {
@@ -164,6 +175,7 @@ impl ClientGame {
             jump_latch: false,
             attack_latch: false,
             alt_latch: false,
+            reload_latch: false,
             select_latch: 0,
             last_weapon: WeaponKind::Pistol,
             seq: 0,
@@ -195,6 +207,9 @@ impl ClientGame {
             anim: VmAnim::default(),
             punch: 0.0,
             menu_orbit: 0.0,
+            slash_t: None,
+            bolt_t: None,
+            inspect_t: None,
         })
     }
 
@@ -218,6 +233,14 @@ impl ClientGame {
 
     fn color_of(&self, id: u8) -> [f32; 3] {
         color_for(self.mode, self.team_of(id), id)
+    }
+
+    fn outfit_of(&self, id: u8) -> Outfit {
+        match (self.mode.is_team(), self.team_of(id)) {
+            (true, Team::Red) => Outfit::Red,
+            (true, Team::Blue) => Outfit::Blue,
+            _ => outfit_from_rgb(player_color(id)),
+        }
     }
 
     fn render_tick(&self) -> f64 {
@@ -453,6 +476,10 @@ impl ClientGame {
                 if victim == self.my_id {
                     self.hud.killed_by = Some((kn.clone(), weapon));
                 }
+                let killer_pos = if killer == self.my_id { Some(self.pred.mv.pos) } else { self.remote(killer).map(|r| r.pos) };
+                if let (Some(from), Some(v), Some(vis)) = (killer_pos, self.remote(victim), self.visuals.as_mut()) {
+                    vis.on_death(victim, from, v.pos);
+                }
                 let (killer_color, victim_color) = (self.color_of(killer), self.color_of(victim));
                 self.hud.feed.push(KillFeedEntry {
                     killer: kn,
@@ -484,12 +511,16 @@ impl ClientGame {
                 if shooter == self.my_id {
                     return; // predicted locally
                 }
-                let muzzle = self.remote(shooter).map_or(from, |r| Visuals::remote_muzzle(&r.pose(true)));
                 ctx.audio.play_at(self.weapon_sound(weapon), from, 1.0);
+                let remote = self.remote(shooter);
                 if let Some(v) = self.visuals.as_mut() {
+                    let muzzle = remote.map_or(from, |r| v.remote_muzzle(shooter, &r.pose(true)));
+                    if let Some(r) = remote {
+                        v.on_remote_shot(ctx, shooter, &r.pose(true));
+                    }
                     if weapon != WeaponKind::Knife {
                         v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
-                        v.muzzle_flash(ctx, muzzle);
+                        v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z));
                     }
                     for (p, n) in impacts {
                         v.impact(ctx, p, n);
@@ -564,6 +595,9 @@ impl ClientGame {
         if self.paused || !ctx.is_cursor_grabbed() {
             return;
         }
+        if input.key_pressed(KeyCode::KeyF) && self.pred.alive && self.pred.weapon.reload == 0.0 {
+            self.inspect_t = Some(0.0);
+        }
         if input.key_pressed(KeyCode::KeyM) && self.mode.is_team() {
             let team = self.my_team().other();
             self.send(&ClientMsg::ChangeTeam { team });
@@ -584,6 +618,7 @@ impl ClientGame {
         self.jump_latch |= input.key_pressed(KeyCode::Space) || input.scroll() != 0.0;
         self.attack_latch |= input.mouse_pressed(MouseButton::Left);
         self.alt_latch |= input.mouse_pressed(MouseButton::Right);
+        self.reload_latch |= input.key_pressed(KeyCode::KeyR);
         for (key, slot) in [(KeyCode::Digit1, 1), (KeyCode::Digit2, 2), (KeyCode::Digit3, 3), (KeyCode::Digit4, 4)] {
             if input.key_pressed(key) {
                 self.select_latch = slot;
@@ -622,7 +657,7 @@ impl ClientGame {
             if i.mouse_down(MouseButton::Right) || self.alt_latch {
                 b |= buttons::ALT;
             }
-            if i.key_down(KeyCode::KeyR) {
+            if i.key_down(KeyCode::KeyR) || self.reload_latch {
                 b |= buttons::RELOAD;
             }
             cmd.buttons = b;
@@ -634,6 +669,7 @@ impl ClientGame {
         self.jump_latch = false;
         self.attack_latch = false;
         self.alt_latch = false;
+        self.reload_latch = false;
         self.select_latch = 0;
         cmd
     }
@@ -689,6 +725,16 @@ impl ClientGame {
             ctx.audio.play(self.weapon_sound(shot.weapon), if shot.weapon == WeaponKind::Knife { 0.6 } else { 0.55 });
             self.anim.kick = 1.0;
             self.punch += def.recoil * 0.6;
+            self.inspect_t = None;
+            match shot.weapon {
+                WeaponKind::Knife => self.slash_t = Some(0.0),
+                WeaponKind::Sniper => self.bolt_t = Some(0.0),
+                _ => {}
+            }
+            let cam = view_rotation(self.yaw, self.pitch);
+            if let Some(v) = self.visuals.as_mut() {
+                v.local_shell(ctx, self.pred.mv.eye(), cam, shot.weapon);
+            }
             if shot.weapon != WeaponKind::Knife {
                 let path = trace_bullet(&map.world, shot.origin, shot.dir, def);
                 let mut end_dist = path.stop;
@@ -701,10 +747,10 @@ impl ClientGame {
                     }
                 }
                 let rot = view_rotation(self.yaw, self.pitch);
-                let muzzle = self.pred.mv.eye() + rot * muzzle_offset(shot.weapon);
                 if let Some(v) = self.visuals.as_mut() {
+                    let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
                     v.tracer(ctx, muzzle, shot.origin + shot.dir * end_dist, Vec3::new(1.0, 0.9, 0.6));
-                    v.muzzle_flash(ctx, muzzle);
+                    v.muzzle_flash(ctx, muzzle, shot.dir);
                     for (p, n) in path.impacts.iter().filter(|(p, _)| p.distance(shot.origin) <= end_dist + 0.01) {
                         v.impact(ctx, *p, *n);
                     }
@@ -713,6 +759,9 @@ impl ClientGame {
         }
         if ev.weapon.dry_fire {
             ctx.audio.play(&self.sounds.dry, 0.5);
+        }
+        if ev.weapon.switched || ev.weapon.reload_started {
+            self.inspect_t = None;
         }
         if ev.weapon.reload_started {
             ctx.audio.play(&self.sounds.reload, 0.5);
@@ -727,6 +776,7 @@ impl ClientGame {
             self.jump_speed = speed;
         }
         if let Some(v) = ev.mv.landed {
+            self.anim.land = (v / 8.0).clamp(0.2, 1.0);
             ctx.audio.play(&self.sounds.land, (v / 12.0).clamp(0.1, 0.8));
         }
         if self.pred.mv.on_ground && !ev.mv.jumped {
@@ -781,6 +831,7 @@ impl ClientGame {
                 on_ground: p1.on_ground,
                 weapon: p1.weapon,
                 team: p1.team,
+                reloading: p1.reloading,
             });
         }
     }
@@ -794,7 +845,7 @@ impl ClientGame {
         ctx.camera.look_at(Vec3::new(0.0, 2.0, 0.0));
         ctx.camera.fov_y = 60f32.to_radians();
         if let Some(v) = self.visuals.as_mut() {
-            v.update_effects(ctx, dt);
+            v.update_effects(ctx, None, dt);
         }
     }
 
@@ -845,10 +896,10 @@ impl ClientGame {
 
         let remotes = self.remotes.clone();
         let present: Vec<u8> = remotes.iter().map(|r| r.id).collect();
-        let colors: Vec<[f32; 3]> = remotes.iter().map(|r| self.color_of(r.id)).collect();
+        let outfits: Vec<Outfit> = remotes.iter().map(|r| self.outfit_of(r.id)).collect();
         if let Some(v) = self.visuals.as_mut() {
-            for (r, c) in remotes.iter().zip(colors) {
-                v.update_player(ctx, r.id, c, r.pose(Some(r.id) != self.spectate), dt);
+            for (r, o) in remotes.iter().zip(outfits) {
+                v.update_player(ctx, r.id, o, r.pose(Some(r.id) != self.spectate), dt);
             }
             v.remove_missing_players(ctx, &present);
         }
@@ -879,12 +930,34 @@ impl ClientGame {
         self.anim.air += (air_target - self.anim.air) * (dt * 6.0).min(1.0);
         self.anim.reload = if w.reload > 0.0 { 1.0 - w.reload / def.reload_time } else { 0.0 };
         self.anim.deploy = if def.deploy_time > 0.0 { w.deploy / def.deploy_time } else { 0.0 };
+        self.anim.land *= (-dt * 7.0).exp();
+        // Timed one-shot animations: progress 0..1, None when finished.
+        let advance = |t: &mut Option<f32>, len: f32, delay: f32| -> f32 {
+            match t {
+                Some(x) => {
+                    *x += dt;
+                    let p = (*x - delay) / len;
+                    if p >= 1.0 {
+                        *t = None;
+                        0.0
+                    } else {
+                        p.max(0.0)
+                    }
+                }
+                None => 0.0,
+            }
+        };
+        self.anim.slash = advance(&mut self.slash_t, 0.3, 0.0);
+        self.anim.bolt = advance(&mut self.bolt_t, 0.7, 0.35);
+        self.anim.inspect = advance(&mut self.inspect_t, 2.2, 0.0);
         let visible = self.pred.alive && w.zoom == 0;
         let anim = self.anim;
         let current = w.current;
+        let outfit = self.outfit_of(self.my_id);
+        let map_world = self.map.as_ref().map(|m| m.world.clone());
         if let Some(v) = self.visuals.as_mut() {
-            v.update_viewmodel(ctx, eye, view_rotation(view_yaw, view_pitch), current, visible, &anim);
-            v.update_effects(ctx, dt);
+            v.update_viewmodel(ctx, eye, view_rotation(view_yaw, view_pitch), current, outfit, visible, &anim);
+            v.update_effects(ctx, map_world.as_ref(), dt);
         }
     }
 
@@ -957,6 +1030,73 @@ impl ClientGame {
         hud::draw(&mut ctx.ui, &self.hud, &view);
     }
 
+    /// Lineup of every outfit in different poses, with an orbiting camera.
+    fn update_showcase(&mut self, ctx: &mut Context, t: f32, orbit: f32, dist: f32, focus: Option<usize>, dt: f32) {
+        let Some(v) = self.visuals.as_mut() else { return };
+        let poses: [(&str, f32, bool, bool, bool, bool, WeaponKind); 7] = [
+            // name, speed, ducked, on_ground, alive, reloading, weapon
+            ("idle", 0.0, false, true, true, false, WeaponKind::Rifle),
+            ("run", 6.0, false, true, true, false, WeaponKind::Rifle),
+            ("strafe", 5.0, false, true, true, false, WeaponKind::Sniper),
+            ("crouch", 1.5, true, true, true, false, WeaponKind::Pistol),
+            ("jump", 6.0, false, false, true, false, WeaponKind::Knife),
+            ("reload", 0.0, false, true, true, true, WeaponKind::Rifle),
+            ("dead", 0.0, false, true, false, false, WeaponKind::Rifle),
+        ];
+        let outfits = [Outfit::Red, Outfit::Blue, outfit_from_rgb(player_color(4))];
+        for (row, outfit) in outfits.iter().enumerate() {
+            for (col, (name, speed, ducked, on_ground, alive, reloading, weapon)) in poses.iter().enumerate() {
+                let id = (row * poses.len() + col + 1) as u8;
+                let pos = Vec3::new(col as f32 * 1.6 - 4.8, 0.0, row as f32 * 2.2 - 2.0);
+                let vel = if *name == "strafe" { Vec3::X * *speed } else { Vec3::NEG_Z * *speed };
+                // The dead pose replays its fall every 4 seconds.
+                let alive = *alive || (t % 4.0) < 0.05;
+                if *name == "dead" && (t % 4.0) < 0.05 {
+                    v.on_death(id, pos + Vec3::new(0.0, 0.0, -5.0), pos);
+                }
+                let pose = PlayerPose {
+                    pos,
+                    vel,
+                    yaw: 0.0,
+                    pitch: (t * 0.8).sin() * 0.25,
+                    ducked: *ducked,
+                    on_ground: *on_ground,
+                    alive,
+                    weapon: *weapon,
+                    reloading: *reloading,
+                    visible: true,
+                };
+                v.update_player(ctx, id, *outfit, pose, dt);
+            }
+        }
+        let target = match focus {
+            Some(col) => Vec3::new(col as f32 * 1.6 - 4.8, 0.9, -2.0),
+            None => Vec3::new(0.0, 0.9, 0.0),
+        };
+        let height = 0.35 * dist.min(8.0);
+        ctx.camera.position = target + Vec3::new(orbit.sin() * dist, height, -orbit.cos() * dist);
+        ctx.camera.look_at(target);
+        ctx.camera.fov_y = 55f32.to_radians();
+        let size = ctx.ui.size();
+        let s = (size.y / 720.0).max(0.6);
+        ctx.ui.text_centered(size.x * 0.5, 16.0 * s, 16.0 * s, [1.0, 0.6, 0.25, 1.0], "MODEL SHOWCASE  -  ESC to quit");
+        ctx.ui.text_centered(
+            size.x * 0.5,
+            40.0 * s,
+            11.0 * s,
+            [0.9, 0.9, 0.9, 1.0],
+            "idle   run   strafe   crouch   jump   reload   death     (red / blue / deathmatch)",
+        );
+        ctx.ui.text_centered(
+            size.x * 0.5,
+            size.y - 28.0 * s,
+            10.0 * s,
+            [0.8, 0.8, 0.8, 1.0],
+            "arrows: orbit / zoom    1-7: focus a pose    0: overview",
+        );
+        v.update_effects(ctx, None, dt);
+    }
+
     /// Clickable in-game menu (Esc).
     fn draw_pause_menu(&mut self, ctx: &mut Context) {
         let input = ctx.input.clone();
@@ -1023,6 +1163,11 @@ impl Game for ClientGame {
         match self.startup.take() {
             Some(Startup::Host(cfg)) => self.host(ctx, cfg),
             Some(Startup::Connect { addr, password }) => self.connect(ctx, addr, password),
+            Some(Startup::Showcase) => {
+                let stage = "name Showcase\nsun -0.5 -1 -0.7\ncolor 0.42 0.44 0.48\nbox -30 -1 -30 30 0 30\n";
+                let _ = self.load_map(ctx, stage);
+                self.phase = Phase::Showcase { t: 0.0, orbit: -1.2, dist: 9.0, focus: None };
+            }
             _ => {}
         }
     }
@@ -1037,6 +1182,29 @@ impl Game for ClientGame {
         self.hud.update(dt);
 
         match &mut self.phase {
+            Phase::Showcase { t, orbit, dist, focus } => {
+                *t += dt;
+                let i = &ctx.input;
+                *orbit += i.axis(KeyCode::ArrowLeft, KeyCode::ArrowRight) * dt * 1.5;
+                *dist = (*dist * (1.0 - i.axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * dt * 1.2)).clamp(1.5, 20.0);
+                for (k, n) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7]
+                    .into_iter()
+                    .zip(0..)
+                {
+                    if i.key_pressed(k) {
+                        *focus = Some(n);
+                    }
+                }
+                if i.key_pressed(KeyCode::Digit0) {
+                    *focus = None;
+                }
+                let (t, orbit, dist, focus) = (*t, *orbit, *dist, *focus);
+                self.update_showcase(ctx, t, orbit, dist, focus, dt);
+                if ctx.input.key_pressed(KeyCode::Escape) {
+                    ctx.exit();
+                }
+                return;
+            }
             Phase::Menu => {
                 self.update_menu_camera(ctx, dt);
                 self.menu.update(dt, &mut self.socket, &self.settings);

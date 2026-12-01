@@ -21,6 +21,7 @@ USAGE:
     strafe --host [OPTIONS]               host a game and play (skips the menu)
     strafe --connect HOST[:PORT]          join a server (skips the menu)
     strafe --server [OPTIONS]             run a dedicated server (no window)
+    strafe --showcase                     model viewer: characters and animations
 
 SERVER OPTIONS (--host / --server):
     --config FILE       load settings from a server.cfg file (see deploy/server.cfg)
@@ -54,6 +55,7 @@ struct Args {
     connect: Option<String>,
     password: String,
     host: bool,
+    showcase: bool,
     dedicated: bool,
     server_settings: Vec<(String, String)>,
     bots: Option<usize>,
@@ -79,6 +81,7 @@ fn parse_args() -> anyhow::Result<Args> {
             }
             "--connect" | "-c" => a.connect = Some(val()?),
             "--host" => a.host = true,
+            "--showcase" => a.showcase = true,
             "--server" => a.dedicated = true,
             "--password" => {
                 let v = val()?;
@@ -190,7 +193,9 @@ fn main() -> anyhow::Result<()> {
         settings.volume = v;
     }
 
-    let startup = if let Some(host) = &args.connect {
+    let startup = if args.showcase {
+        Startup::Showcase
+    } else if let Some(host) = &args.connect {
         Startup::Connect { addr: resolve(host)?, password: args.password.clone() }
     } else if args.host {
         let cfg = server_config(&args, 5, Some(&settings))?;

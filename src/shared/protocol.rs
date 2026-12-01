@@ -94,6 +94,7 @@ pub struct NetPlayer {
     pub ping: u16,
     pub bot: bool,
     pub team: Team,
+    pub reloading: bool,
 }
 
 pub mod tricks {

@@ -1,9 +1,11 @@
-//! 3D scene management on the client: map geometry, player models, the
-//! first-person weapon, and short-lived effects.
+//! 3D scene management on the client: map geometry, animated player models,
+//! the first-person weapon and arms, and short-lived effects.
 
+use super::models::{self, body, bone_rotation, two_bone_ik, Outfit, WeaponModel};
 use crate::shared::map::Map;
 use crate::shared::player::hitboxes;
 use crate::shared::weapons::WeaponKind;
+use rust_engine::collision::CollisionWorld;
 use rust_engine::prelude::*;
 use std::collections::HashMap;
 
@@ -14,95 +16,6 @@ pub struct Meshes {
 
 /// Marks entities belonging to the loaded map.
 pub struct MapTag;
-
-/// Body parts of a remote player's model.
-const PARTS: usize = 8;
-/// Index of the gun in [`layout`]'s part order.
-const GUN: usize = 7;
-
-pub struct PlayerModel {
-    parts: [Entity; PARTS],
-    walk_phase: f32,
-    /// Seconds since death (None while alive).
-    dead_for: Option<f32>,
-    death_pos: Vec3,
-    death_yaw: f32,
-    color: [f32; 3],
-}
-
-/// What a remote player is doing this frame.
-#[derive(Clone, Copy)]
-pub struct PlayerPose {
-    pub pos: Vec3,
-    pub vel: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub ducked: bool,
-    pub on_ground: bool,
-    pub alive: bool,
-    pub weapon: WeaponKind,
-    pub visible: bool,
-}
-
-fn gun_size(w: WeaponKind) -> Vec3 {
-    match w {
-        WeaponKind::Rifle => Vec3::new(0.07, 0.1, 0.72),
-        WeaponKind::Sniper => Vec3::new(0.07, 0.1, 0.98),
-        WeaponKind::Pistol => Vec3::new(0.05, 0.09, 0.26),
-        WeaponKind::Knife => Vec3::new(0.02, 0.04, 0.26),
-    }
-}
-
-/// Model-space layout for a pose: (pivot, rotation, offset from pivot, size) per part.
-fn layout(p: &PlayerPose, walk_phase: f32) -> [(Vec3, Quat, Vec3, Vec3); PARTS] {
-    let hip = if p.ducked { 0.62 } else { 0.92 };
-    let torso_h = if p.ducked { 0.45 } else { 0.6 };
-    let lean = if p.ducked { -0.25 } else { 0.0 };
-    let top = hip + torso_h;
-    let hb = hitboxes(Vec3::ZERO, p.ducked);
-    let speed = Vec2::new(p.vel.x, p.vel.z).length();
-    let (swing_l, swing_r) = if !p.on_ground {
-        (0.45, -0.25)
-    } else {
-        let amp = (speed / 6.35).min(1.0) * 0.65;
-        (walk_phase.sin() * amp, -walk_phase.sin() * amp)
-    };
-    let crouch_leg = if p.ducked { -0.5 } else { 0.0 };
-    let aim = std::f32::consts::FRAC_PI_2 + p.pitch;
-    let shoulder_y = top - 0.08;
-    let gs = gun_size(p.weapon);
-    // Order: torso, head, visor, left leg, right leg, left arm, right arm, gun.
-    [
-        (Vec3::new(0.0, hip, 0.0), Quat::from_rotation_x(lean), Vec3::new(0.0, torso_h * 0.5, 0.0), Vec3::new(0.46, torso_h, 0.26)),
-        (hb.head_center, Quat::from_rotation_x(p.pitch * 0.4), Vec3::ZERO, Vec3::splat(0.27)),
-        (hb.head_center, Quat::from_rotation_x(p.pitch * 0.4), Vec3::new(0.0, 0.02, -0.14), Vec3::new(0.22, 0.07, 0.03)),
-        (Vec3::new(-0.12, hip, 0.0), Quat::from_rotation_x(swing_l + crouch_leg), Vec3::new(0.0, -hip * 0.5, 0.0), Vec3::new(0.17, hip, 0.2)),
-        (Vec3::new(0.12, hip, 0.0), Quat::from_rotation_x(swing_r + crouch_leg), Vec3::new(0.0, -hip * 0.5, 0.0), Vec3::new(0.17, hip, 0.2)),
-        (
-            Vec3::new(-0.27, shoulder_y, 0.0),
-            Quat::from_rotation_y(-0.55) * Quat::from_rotation_x(aim),
-            Vec3::new(0.0, -0.27, 0.0),
-            Vec3::new(0.11, 0.54, 0.11),
-        ),
-        (Vec3::new(0.27, shoulder_y, 0.0), Quat::from_rotation_y(0.15) * Quat::from_rotation_x(aim), Vec3::new(0.0, -0.25, 0.0), Vec3::new(0.11, 0.5, 0.11)),
-        (Vec3::new(0.12, shoulder_y - 0.06, 0.0), Quat::from_rotation_x(p.pitch), Vec3::new(0.0, 0.0, -gs.z * 0.5 - 0.22), gs),
-    ]
-}
-
-struct Effect {
-    entity: Entity,
-    ttl: f32,
-    fade_light: bool,
-}
-
-/// One box of a first-person weapon model, in camera space.
-struct VmPart {
-    entity: Entity,
-    weapon: WeaponKind,
-    offset: Vec3,
-    scale: Vec3,
-    rot: Quat,
-}
 
 pub const PLAYER_COLORS: [[f32; 3]; 12] = [
     [0.95, 0.30, 0.25],
@@ -123,63 +36,215 @@ pub fn player_color(id: u8) -> [f32; 3] {
     PLAYER_COLORS[id as usize % PLAYER_COLORS.len()]
 }
 
-pub struct Visuals {
-    pub meshes: Meshes,
-    players: HashMap<u8, PlayerModel>,
-    viewmodel: Vec<VmPart>,
-    effects: Vec<Effect>,
-    impacts: std::collections::VecDeque<Entity>,
-}
-
-fn vm_parts() -> Vec<(WeaponKind, Vec3, Vec3, Material, Quat)> {
-    let dark = Material::color(0.12, 0.12, 0.13).with_roughness(0.45).with_metallic(0.6);
-    let wood = Material::color(0.52, 0.30, 0.14).with_roughness(0.7);
-    let steel = Material::color(0.75, 0.76, 0.78).with_roughness(0.25).with_metallic(1.0);
-    let green = Material::color(0.28, 0.38, 0.22).with_roughness(0.6);
-    let id = Quat::IDENTITY;
-    let v = Vec3::new;
-    use WeaponKind::*;
-    vec![
-        // AK-47
-        (Rifle, v(0.14, -0.16, -0.42), v(0.055, 0.08, 0.38), dark, id),
-        (Rifle, v(0.14, -0.145, -0.74), v(0.025, 0.025, 0.3), dark, id),
-        (Rifle, v(0.14, -0.168, -0.62), v(0.062, 0.06, 0.18), wood, id),
-        (Rifle, v(0.14, -0.25, -0.47), v(0.04, 0.13, 0.06), dark, Quat::from_rotation_x(0.35)),
-        // Deagle
-        (Pistol, v(0.12, -0.13, -0.36), v(0.045, 0.06, 0.22), steel, id),
-        (Pistol, v(0.12, -0.19, -0.29), v(0.04, 0.1, 0.05), dark, Quat::from_rotation_x(-0.25)),
-        // Knife
-        (Knife, v(0.13, -0.17, -0.3), v(0.03, 0.035, 0.1), dark, id),
-        (Knife, v(0.13, -0.16, -0.42), v(0.008, 0.035, 0.16), steel, id),
-        // AWP
-        (Sniper, v(0.14, -0.17, -0.45), v(0.06, 0.08, 0.5), green, id),
-        (Sniper, v(0.14, -0.15, -0.86), v(0.025, 0.025, 0.4), dark, id),
-        (Sniper, v(0.14, -0.095, -0.45), v(0.045, 0.045, 0.26), dark, id),
-        (Sniper, v(0.14, -0.23, -0.42), v(0.04, 0.06, 0.07), dark, id),
-    ]
-    .into_iter()
-    .map(|(w, o, sc, m, r)| (w, vm_shift(o), sc * 0.8, m, r))
-    .collect()
-}
-
-/// Moves authored part offsets to where the gun sits on screen.
-fn vm_shift(o: Vec3) -> Vec3 {
-    Vec3::new(o.x * 0.8 + 0.07, o.y * 0.8 - 0.05, o.z * 0.8 - 0.12)
-}
-
-/// Muzzle position in camera space.
-pub fn muzzle_offset(w: WeaponKind) -> Vec3 {
-    vm_shift(match w {
-        WeaponKind::Rifle => Vec3::new(0.14, -0.145, -0.9),
-        WeaponKind::Pistol => Vec3::new(0.12, -0.12, -0.48),
-        WeaponKind::Knife => Vec3::new(0.13, -0.16, -0.5),
-        WeaponKind::Sniper => Vec3::new(0.14, -0.15, -1.06),
-    })
-}
-
 pub fn view_rotation(yaw: f32, pitch: f32) -> Quat {
     Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch)
 }
+
+// ------------------------------------------------------------------ assets
+
+struct CharacterHandles {
+    pelvis: MeshHandle,
+    torso: MeshHandle,
+    head: MeshHandle,
+    upper_arm: MeshHandle,
+    forearm: MeshHandle,
+    thigh: MeshHandle,
+    shin: MeshHandle,
+}
+
+struct WeaponHandles {
+    body: MeshHandle,
+    mag: Option<MeshHandle>,
+    model: WeaponModel,
+}
+
+fn weapon_handles(ctx: &mut Context) -> HashMap<WeaponKind, WeaponHandles> {
+    WeaponKind::ALL
+        .into_iter()
+        .map(|w| {
+            let model = models::weapon(w);
+            let body = ctx.renderer.add_mesh(&model.body);
+            let mag = model.mag.as_ref().map(|m| ctx.renderer.add_mesh(m));
+            (w, WeaponHandles { body, mag, model })
+        })
+        .collect()
+}
+
+fn model_material() -> Material {
+    Material::color(1.0, 1.0, 1.0).with_roughness(0.65)
+}
+
+fn gun_material() -> Material {
+    Material::color(1.0, 1.0, 1.0).with_roughness(0.4).with_metallic(0.35)
+}
+
+// ------------------------------------------------------------------ players
+
+/// Animation inputs for a remote player this frame.
+#[derive(Clone, Copy)]
+pub struct PlayerPose {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub ducked: bool,
+    pub on_ground: bool,
+    pub alive: bool,
+    pub weapon: WeaponKind,
+    pub reloading: bool,
+    pub visible: bool,
+}
+
+// Part order: pelvis, torso, head, upper arm L/R, forearm L/R, thigh L/R,
+// shin L/R, gun, magazine.
+const P_GUN: usize = 11;
+const P_MAG: usize = 12;
+const PARTS: usize = 13;
+
+pub struct PlayerModel {
+    parts: [Entity; PARTS],
+    outfit: Outfit,
+    walk_phase: f32,
+    smooth_vel: Vec3,
+    lean: f32,
+    kick: f32,
+    reload_t: f32,
+    switch_t: f32,
+    last_weapon: WeaponKind,
+    land_t: f32,
+    was_on_ground: bool,
+    breathe: f32,
+    dead_for: Option<f32>,
+    death_pos: Vec3,
+    death_yaw: f32,
+    death_dir: Vec3,
+}
+
+/// One part's model-space transform.
+#[derive(Clone, Copy)]
+struct Bone {
+    pos: Vec3,
+    rot: Quat,
+}
+
+fn bone(pos: Vec3, rot: Quat) -> Bone {
+    Bone { pos, rot }
+}
+
+/// Model-space weapon transform for a pose (origin at the grip).
+fn weapon_bone(pose: &PlayerPose, m: &PlayerModel, torso: Bone) -> Bone {
+    let shoulder_mid = torso.pos + torso.rot * Vec3::new(0.0, body::SHOULDER_Y - 0.06, 0.0);
+    let reach = match pose.weapon {
+        WeaponKind::Pistol => -0.42,
+        WeaponKind::Knife => -0.32,
+        _ => -0.2,
+    };
+    let side = if pose.weapon == WeaponKind::Pistol { 0.04 } else { 0.1 };
+    let lowered = (m.switch_t / 0.35).clamp(0.0, 1.0) * 0.9;
+    let reload = (m.reload_t * std::f32::consts::PI * 2.0).sin().abs() * pose.reloading as u8 as f32;
+    let pitch = pose.pitch - lowered - reload * 0.35;
+    let rot = Quat::from_rotation_x(pitch) * Quat::from_rotation_z(reload * 0.6);
+    let pos = shoulder_mid + Quat::from_rotation_x(pitch) * Vec3::new(side, -0.12, reach + m.kick * 0.07);
+    bone(pos, rot)
+}
+
+/// Compute every part's model-space transform.
+fn rig(pose: &PlayerPose, m: &PlayerModel, gun: &WeaponModel, dead: f32) -> [Bone; PARTS] {
+    let forward = Vec3::NEG_Z;
+    // Movement direction in model space drives the stepping.
+    let local_vel = Quat::from_rotation_y(pose.yaw) * m.smooth_vel;
+    let speed = Vec2::new(local_vel.x, local_vel.z).length();
+    let amount = (speed / 6.35).min(1.2);
+    let step_dir = if speed > 0.1 { Vec3::new(local_vel.x, 0.0, local_vel.z) / speed } else { Vec3::NEG_Z };
+
+    let crumple = (dead / 0.25).min(1.0);
+    let crouch_hip = 0.55;
+    let mut hip_y = if pose.ducked { crouch_hip } else { 0.9 };
+    hip_y -= (m.walk_phase * 2.0).cos().abs() * 0.03 * amount + m.land_t * 0.12 + crumple * 0.3;
+    let breathe = m.breathe.sin() * 0.008;
+
+    let pelvis = bone(Vec3::new(0.0, hip_y, 0.0), Quat::from_rotation_z(m.lean * 0.5));
+    let torso_lean = if pose.ducked { -0.42 } else { -0.05 * amount };
+    let torso = bone(
+        pelvis.pos + Vec3::Y * 0.06,
+        Quat::from_rotation_z(m.lean) * Quat::from_rotation_x(torso_lean + pose.pitch * 0.2 + breathe),
+    );
+    // The head sits where the hitbox is, looking where the player aims.
+    let hb = hitboxes(Vec3::ZERO, pose.ducked);
+    let head = bone(hb.head_center - Vec3::Y * (0.14 + crumple * 0.3), Quat::from_rotation_x(pose.pitch * 0.6));
+
+    // Legs: two-bone IK toward animated foot targets.
+    let mut legs = [(Bone { pos: Vec3::ZERO, rot: Quat::IDENTITY }, Bone { pos: Vec3::ZERO, rot: Quat::IDENTITY }); 2];
+    for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+        let hip = pelvis.pos + pelvis.rot * Vec3::new(side * body::HIP_X, -0.04, 0.0);
+        let phase = m.walk_phase + if i == 0 { 0.0 } else { std::f32::consts::PI };
+        let stride = 0.32 * amount;
+        let mut foot = Vec3::new(side * 0.13, 0.04, if pose.ducked { -0.06 } else { 0.0 });
+        if pose.on_ground && dead == 0.0 {
+            foot += step_dir * (phase.sin() * stride);
+            foot.y += phase.cos().max(0.0) * 0.12 * amount;
+        } else if dead == 0.0 {
+            foot += Vec3::new(0.0, 0.32 + side * 0.05, 0.08 - side * 0.12); // tucked jump pose
+        }
+        let knee_pole = Vec3::new(side * 0.15, 0.0, -1.0);
+        let knee = two_bone_ik(hip, foot, body::THIGH, body::SHIN, knee_pole);
+        let foot_end = knee + (foot - knee).normalize_or(Vec3::NEG_Y) * body::SHIN;
+        legs[i] = (bone(hip, bone_rotation(hip, knee, forward)), bone(knee, bone_rotation(knee, foot_end, forward)));
+    }
+
+    // Weapon and arms: hands on the gun.
+    let gun_b = weapon_bone(pose, m, torso);
+    let to_model = |p: Vec3| gun_b.pos + gun_b.rot * p;
+    let grip = to_model(Vec3::new(0.0, -0.04, 0.0));
+    let mag_world = to_model(gun.mag_pos);
+    let support = match (gun.support, pose.reloading && pose.weapon != WeaponKind::Knife) {
+        (_, true) => {
+            // Left hand goes to the magazine and down, as if swapping it.
+            let t = (m.reload_t * std::f32::consts::PI * 2.0).sin().max(0.0);
+            Some(mag_world - Vec3::Y * (0.05 + t * 0.18))
+        }
+        (Some(s), _) => Some(to_model(s)),
+        (None, _) => None,
+    };
+    let mut arms = [(Bone { pos: Vec3::ZERO, rot: Quat::IDENTITY }, Bone { pos: Vec3::ZERO, rot: Quat::IDENTITY }); 2];
+    for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+        let shoulder = torso.pos + torso.rot * Vec3::new(side * body::SHOULDER_X, body::SHOULDER_Y - 0.04, 0.0);
+        let target = if dead > 0.0 {
+            shoulder + Vec3::new(side * 0.25, -0.45, 0.1)
+        } else if side > 0.0 {
+            grip
+        } else {
+            support.unwrap_or(shoulder + Vec3::new(-0.1, -0.5, -0.1))
+        };
+        let pole = Vec3::new(side * 0.8, -1.0, 0.3);
+        let elbow = two_bone_ik(shoulder, target, body::UPPER_ARM, body::FOREARM, pole);
+        let hand = elbow + (target - elbow).normalize_or(Vec3::NEG_Y) * body::FOREARM;
+        let hand_fwd = gun_b.rot * Vec3::NEG_Z;
+        arms[i] = (bone(shoulder, bone_rotation(shoulder, elbow, hand_fwd)), bone(elbow, bone_rotation(elbow, hand, hand_fwd)));
+    }
+
+    let mag_bone = bone(
+        if pose.reloading { support.unwrap_or(mag_world) - gun_b.rot * Vec3::new(0.0, -0.05, 0.0) } else { mag_world },
+        gun_b.rot,
+    );
+    [
+        pelvis,
+        torso,
+        head,
+        arms[0].0,
+        arms[1].0,
+        arms[0].1,
+        arms[1].1,
+        legs[0].0,
+        legs[1].0,
+        legs[0].1,
+        legs[1].1,
+        gun_b,
+        mag_bone,
+    ]
+}
+
+// ------------------------------------------------------------------ viewmodel
 
 /// Animation inputs for the first-person weapon.
 #[derive(Default, Clone, Copy)]
@@ -187,24 +252,110 @@ pub struct VmAnim {
     pub bob_phase: f32,
     pub bob_amount: f32,
     pub kick: f32,
+    /// 0..1 progress through a reload (0 = not reloading).
     pub reload: f32,
+    /// 1 = just switched, 0 = ready.
     pub deploy: f32,
     pub sway: Vec2,
     pub air: f32,
+    /// 1 = just swung the knife.
+    pub slash: f32,
+    /// 1 = just fired the AWP (bolt cycle).
+    pub bolt: f32,
+    /// 0..1 inspect progress.
+    pub inspect: f32,
+    /// 1 = just landed.
+    pub land: f32,
+}
+
+/// Where the gun's grip sits in camera space when idle.
+fn vm_base(w: WeaponKind) -> Vec3 {
+    match w {
+        WeaponKind::Rifle => Vec3::new(0.16, -0.2, -0.44),
+        WeaponKind::Sniper => Vec3::new(0.16, -0.21, -0.42),
+        WeaponKind::Pistol => Vec3::new(0.12, -0.17, -0.42),
+        WeaponKind::Knife => Vec3::new(0.16, -0.2, -0.36),
+    }
+}
+
+/// First-person arm segment lengths (match models::fp_arm).
+const FP_UPPER: f32 = 0.38;
+const FP_FORE: f32 = 0.4;
+
+struct Viewmodel {
+    gun: Entity,
+    mag: Entity,
+    upper: [Entity; 2],
+    fore: [Entity; 2],
+    outfit: Option<Outfit>,
+}
+
+// ------------------------------------------------------------------ effects
+
+struct Effect {
+    entity: Entity,
+    ttl: f32,
+    kind: EffectKind,
+}
+
+enum EffectKind {
+    Static,
+    FadeLight,
+    /// Grows from `from` to `to` scale over its lifetime.
+    Puff { age: f32, life: f32, from: f32, to: f32, vel: Vec3 },
+    Shell { vel: Vec3, spin: Vec3 },
+}
+
+pub struct Visuals {
+    pub meshes: Meshes,
+    characters: HashMap<Outfit, CharacterHandles>,
+    weapons: HashMap<WeaponKind, WeaponHandles>,
+    shell_mesh: MeshHandle,
+    players: HashMap<u8, PlayerModel>,
+    vm: Viewmodel,
+    effects: Vec<Effect>,
+    impacts: std::collections::VecDeque<Entity>,
+    rng: u32,
 }
 
 impl Visuals {
     pub fn new(ctx: &mut Context) -> Self {
-        let meshes = Meshes {
-            cube: ctx.renderer.add_mesh(&Mesh::cube()),
-            sphere: ctx.renderer.add_mesh(&Mesh::sphere(20, 12)),
+        let meshes = Meshes { cube: ctx.renderer.add_mesh(&Mesh::cube()), sphere: ctx.renderer.add_mesh(&Mesh::sphere(16, 10)) };
+        let weapons = weapon_handles(ctx);
+        let mut shell = Mesh::default();
+        shell.add_box(Vec3::ZERO, Vec3::new(0.012, 0.012, 0.035), Quat::IDENTITY, srgb(0.85, 0.65, 0.25));
+        let shell_mesh = ctx.renderer.add_mesh(&shell);
+        let hidden = |ctx: &mut Context, mesh: MeshHandle, mat: Material| {
+            let mut r = MeshRenderer::new(mesh, mat).without_shadows();
+            r.visible = false;
+            ctx.world.spawn((Transform::IDENTITY, r))
         };
-        let mut viewmodel = Vec::new();
-        for (weapon, offset, scale, material, rot) in vm_parts() {
-            let entity = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(meshes.cube, material).without_shadows()));
-            viewmodel.push(VmPart { entity, weapon, offset, scale, rot });
+        let rifle = weapons[&WeaponKind::Rifle].body;
+        let vm = Viewmodel {
+            gun: hidden(ctx, rifle, gun_material()),
+            mag: hidden(ctx, rifle, gun_material()),
+            upper: [hidden(ctx, meshes.cube, model_material()), hidden(ctx, meshes.cube, model_material())],
+            fore: [hidden(ctx, meshes.cube, model_material()), hidden(ctx, meshes.cube, model_material())],
+            outfit: None,
+        };
+        Self {
+            meshes,
+            characters: HashMap::new(),
+            weapons,
+            shell_mesh,
+            players: HashMap::new(),
+            vm,
+            effects: Vec::new(),
+            impacts: Default::default(),
+            rng: 0x2545_F491,
         }
-        Self { meshes, players: HashMap::new(), viewmodel, effects: Vec::new(), impacts: Default::default() }
+    }
+
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng as f32 / u32::MAX as f32
     }
 
     pub fn load_map(&mut self, ctx: &mut Context, map: &Map) {
@@ -212,7 +363,6 @@ impl Visuals {
         for e in old {
             let _ = ctx.world.despawn(e);
         }
-        // Merge brushes by color: one mesh (and one draw call) per color.
         let mut groups: Vec<([f32; 3], Mesh)> = Vec::new();
         for b in &map.brushes {
             let mesh = b.brush.mesh();
@@ -223,9 +373,7 @@ impl Visuals {
                     groups.last_mut().unwrap()
                 }
             };
-            let base = group.1.vertices.len() as u32;
-            group.1.vertices.extend(mesh.vertices);
-            group.1.indices.extend(mesh.indices.iter().map(|i| i + base));
+            group.1.append(&mesh, Mat4::IDENTITY, Vec4::ONE);
         }
         for (c, mesh) in groups {
             let handle = ctx.renderer.add_mesh(&mesh);
@@ -233,71 +381,174 @@ impl Visuals {
             ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(handle, material), MapTag));
         }
         for l in &map.lights {
-            ctx.world.spawn((
-                Transform::from_translation(l.pos),
-                PointLight { color: l.color, intensity: l.intensity, range: l.range },
-                MapTag,
-            ));
+            ctx.world.spawn((Transform::from_translation(l.pos), PointLight { color: l.color, intensity: l.intensity, range: l.range }, MapTag));
         }
         ctx.lighting.sun_direction = map.sun;
         ctx.lighting.shadow_extent = 35.0;
         ctx.lighting.sun_intensity = 3.2;
     }
 
-    fn model_for(&mut self, ctx: &mut Context, id: u8, color: [f32; 3]) -> &mut PlayerModel {
-        if self.players.get(&id).is_some_and(|m| m.color != color) {
+    fn character(&mut self, ctx: &mut Context, outfit: Outfit) -> &CharacterHandles {
+        self.characters.entry(outfit).or_insert_with(|| {
+            let c = models::character(outfit);
+            CharacterHandles {
+                pelvis: ctx.renderer.add_mesh(&c.pelvis),
+                torso: ctx.renderer.add_mesh(&c.torso),
+                head: ctx.renderer.add_mesh(&c.head),
+                upper_arm: ctx.renderer.add_mesh(&c.upper_arm),
+                forearm: ctx.renderer.add_mesh(&c.forearm),
+                thigh: ctx.renderer.add_mesh(&c.thigh),
+                shin: ctx.renderer.add_mesh(&c.shin),
+            }
+        })
+    }
+
+    fn model_for(&mut self, ctx: &mut Context, id: u8, outfit: Outfit) {
+        if self.players.get(&id).is_some_and(|m| m.outfit != outfit) {
             let m = self.players.remove(&id).unwrap();
             for e in m.parts {
                 let _ = ctx.world.despawn(e);
             }
         }
-        let cube = self.meshes.cube;
-        self.players.entry(id).or_insert_with(|| {
-            let shirt = Material::color(color[0], color[1], color[2]).with_roughness(0.6);
-            let sleeves = Material::color(color[0] * 0.8, color[1] * 0.8, color[2] * 0.8).with_roughness(0.6);
-            let pants = Material::color(0.16, 0.17, 0.2).with_roughness(0.8);
-            let skin = Material::color(0.86, 0.72, 0.6).with_roughness(0.7);
-            let visor = Material::color(0.05, 0.05, 0.08).with_roughness(0.1).with_metallic(0.8);
-            let gun = Material::color(0.1, 0.1, 0.11).with_roughness(0.4).with_metallic(0.5);
-            let mats = [shirt, skin, visor, pants, pants, sleeves, sleeves, gun];
-            let parts = mats.map(|m| ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(cube, m))));
-            PlayerModel { parts, walk_phase: 0.0, dead_for: None, death_pos: Vec3::ZERO, death_yaw: 0.0, color }
-        })
+        if self.players.contains_key(&id) {
+            return;
+        }
+        let h = self.character(ctx, outfit);
+        let meshes = [h.pelvis, h.torso, h.head, h.upper_arm, h.upper_arm, h.forearm, h.forearm, h.thigh, h.thigh, h.shin, h.shin];
+        let rifle = self.weapons[&WeaponKind::Rifle].body;
+        let mut parts = [Entity::DANGLING; PARTS];
+        for (i, mesh) in meshes.into_iter().enumerate() {
+            parts[i] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(mesh, model_material())));
+        }
+        parts[P_GUN] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(rifle, gun_material())));
+        parts[P_MAG] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(rifle, gun_material())));
+        self.players.insert(
+            id,
+            PlayerModel {
+                parts,
+                outfit,
+                walk_phase: 0.0,
+                smooth_vel: Vec3::ZERO,
+                lean: 0.0,
+                kick: 0.0,
+                reload_t: 0.0,
+                switch_t: 0.0,
+                last_weapon: WeaponKind::Rifle,
+                land_t: 0.0,
+                was_on_ground: true,
+                breathe: id as f32,
+                dead_for: None,
+                death_pos: Vec3::ZERO,
+                death_yaw: 0.0,
+                death_dir: Vec3::Z,
+            },
+        );
+    }
+
+    /// A remote player fired: kick their gun and eject a shell.
+    pub fn on_remote_shot(&mut self, ctx: &mut Context, id: u8, pose: &PlayerPose) {
+        if let Some(m) = self.players.get_mut(&id) {
+            m.kick = 1.0;
+        }
+        if pose.weapon != WeaponKind::Knife {
+            if let Some((pos, rot)) = self.remote_gun(id, pose) {
+                let w = &self.weapons[&pose.weapon].model;
+                let at = pos + rot * w.eject;
+                let out = rot * Vec3::new(1.0, 0.6, 0.2);
+                self.spawn_shell(ctx, at, out * 2.5);
+            }
+        }
+    }
+
+    /// Remember which way a player will fall (away from their killer).
+    pub fn on_death(&mut self, id: u8, from: Vec3, victim_pos: Vec3) {
+        if let Some(m) = self.players.get_mut(&id) {
+            let d = victim_pos - from;
+            m.death_dir = Vec3::new(d.x, 0.0, d.z).normalize_or(Vec3::Z);
+        }
     }
 
     /// Animate and place a remote player's model.
-    pub fn update_player(&mut self, ctx: &mut Context, id: u8, color: [f32; 3], pose: PlayerPose, dt: f32) {
-        let model = self.model_for(ctx, id, color);
-        let speed = Vec2::new(pose.vel.x, pose.vel.z).length();
+    pub fn update_player(&mut self, ctx: &mut Context, id: u8, outfit: Outfit, pose: PlayerPose, dt: f32) {
+        self.model_for(ctx, id, outfit);
+        let gun_body = self.weapons[&pose.weapon].body;
+        let gun_mag = self.weapons[&pose.weapon].mag;
+        let m = self.players.get_mut(&id).unwrap();
+        m.smooth_vel += (pose.vel - m.smooth_vel) * (dt * 10.0).min(1.0);
+        let speed = Vec2::new(m.smooth_vel.x, m.smooth_vel.z).length();
         if pose.on_ground {
-            model.walk_phase += speed * dt * 2.2;
+            m.walk_phase += speed.min(8.0) * dt * 2.4;
         }
-        // Death: fall over backwards where they died, then disappear.
-        let (pos, yaw, tilt, visible) = if pose.alive {
-            model.dead_for = None;
-            (pose.pos, pose.yaw, 0.0, pose.visible)
+        let local = Quat::from_rotation_y(pose.yaw) * m.smooth_vel;
+        let target_lean = (-local.x / 6.35).clamp(-1.0, 1.0) * 0.12;
+        m.lean += (target_lean - m.lean) * (dt * 6.0).min(1.0);
+        m.kick *= (-dt * 12.0).exp();
+        m.breathe += dt * 1.7;
+        m.reload_t = if pose.reloading { m.reload_t + dt * 0.45 } else { 0.0 };
+        if pose.weapon != m.last_weapon {
+            m.switch_t = 0.35;
+            m.last_weapon = pose.weapon;
+        }
+        m.switch_t = (m.switch_t - dt).max(0.0);
+        if pose.on_ground && !m.was_on_ground {
+            m.land_t = 1.0;
+        }
+        m.was_on_ground = pose.on_ground;
+        m.land_t *= (-dt * 8.0).exp();
+
+        let (pos, yaw, tilt_rot, visible, dead) = if pose.alive {
+            m.dead_for = None;
+            (pose.pos, pose.yaw, Quat::IDENTITY, pose.visible, 0.0)
         } else {
-            let t = match model.dead_for {
+            let t = match m.dead_for {
                 Some(t) => t + dt,
                 None => {
-                    model.death_pos = pose.pos;
-                    model.death_yaw = pose.yaw;
+                    m.death_pos = pose.pos;
+                    m.death_yaw = pose.yaw;
                     0.0
                 }
             };
-            model.dead_for = Some(t);
-            let fall = (t / 0.35).min(1.0);
-            (model.death_pos, model.death_yaw, fall * fall * std::f32::consts::FRAC_PI_2, pose.visible && t < 3.0)
+            m.dead_for = Some(t);
+            let fall = ((t - 0.1) / 0.45).clamp(0.0, 1.0);
+            let angle = fall * fall * 1.45;
+            let axis = Vec3::Y.cross(m.death_dir).normalize_or(Vec3::X);
+            (m.death_pos, m.death_yaw, Quat::from_axis_angle(axis, angle), pose.visible && t < 4.0, t + 0.001)
         };
-        let root_rot = Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(tilt);
-        let parts = model.parts;
-        for (i, (pivot, rot, off, size)) in layout(&pose, model.walk_phase).into_iter().enumerate() {
-            let local_pos = pivot + rot * off;
-            let t = Transform::from_translation(pos + root_rot * local_pos).with_rotation(root_rot * rot).with_scale(size);
+        let gun = &self.weapons[&pose.weapon].model;
+        let bones = rig(&pose, m, gun, dead);
+        let root_rot = tilt_rot * Quat::from_rotation_y(-yaw);
+        let parts = m.parts;
+        for i in 0..PARTS {
+            let b = bones[i];
+            let t = Transform::from_translation(pos + root_rot * b.pos).with_rotation(root_rot * b.rot);
             if let Ok((tr, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(parts[i]) {
                 *tr = t;
                 r.visible = visible;
+                if i == P_GUN {
+                    r.mesh = gun_body;
+                } else if i == P_MAG {
+                    match gun_mag {
+                        Some(h) => r.mesh = h,
+                        None => r.visible = false,
+                    }
+                }
             }
+        }
+    }
+
+    fn remote_gun(&self, id: u8, pose: &PlayerPose) -> Option<(Vec3, Quat)> {
+        let m = self.players.get(&id)?;
+        let gun = &self.weapons[&pose.weapon].model;
+        let bones = rig(pose, m, gun, 0.0);
+        let root = Quat::from_rotation_y(-pose.yaw);
+        Some((pose.pos + root * bones[P_GUN].pos, root * bones[P_GUN].rot))
+    }
+
+    /// Muzzle of a remote player's gun (for tracers and flashes).
+    pub fn remote_muzzle(&self, id: u8, pose: &PlayerPose) -> Vec3 {
+        match self.remote_gun(id, pose) {
+            Some((pos, rot)) => pos + rot * self.weapons[&pose.weapon].model.muzzle,
+            None => pose.pos + Vec3::Y * 1.4,
         }
     }
 
@@ -321,39 +572,118 @@ impl Visuals {
         for e in self.impacts.drain(..) {
             let _ = ctx.world.despawn(e);
         }
-        for part in &self.viewmodel {
-            if let Ok(r) = ctx.world.query_one_mut::<&mut MeshRenderer>(part.entity) {
+        for e in [self.vm.gun, self.vm.mag, self.vm.upper[0], self.vm.upper[1], self.vm.fore[0], self.vm.fore[1]] {
+            if let Ok(r) = ctx.world.query_one_mut::<&mut MeshRenderer>(e) {
                 r.visible = false;
             }
         }
     }
 
-    /// Gun muzzle of a remote player's model (for tracers and muzzle flashes).
-    pub fn remote_muzzle(pose: &PlayerPose) -> Vec3 {
-        let l = layout(pose, 0.0);
-        let (pivot, rot, off, size) = l[GUN];
-        let tip = pivot + rot * (off + Vec3::new(0.0, 0.0, -size.z * 0.5));
-        pose.pos + Quat::from_rotation_y(-pose.yaw) * tip
+    // ------------------------------------------------------------ viewmodel
+
+    /// Camera-space transform of the first-person gun for the given animation.
+    fn vm_gun(w: WeaponKind, a: &VmAnim) -> (Vec3, Quat) {
+        use std::f32::consts::PI;
+        let bob = Vec3::new(a.bob_phase.sin() * 0.008, -a.bob_phase.sin().abs() * 0.01, 0.0) * a.bob_amount;
+        let reload = (a.reload * PI).sin();
+        let inspect = (a.inspect * PI).sin();
+        let slash = (a.slash * PI).sin();
+        let bolt = (a.bolt * PI).sin();
+        let mut pos = vm_base(w) + bob;
+        pos += Vec3::new(-a.sway.x * 0.02, a.sway.y * 0.02 + 0.015 * a.air - 0.04 * a.land, 0.055 * a.kick);
+        pos.y -= 0.04 * reload + 0.28 * a.deploy;
+        pos.x -= 0.05 * reload;
+        pos += Vec3::new(-0.08, 0.06, -0.2) * inspect;
+        pos += Vec3::new(-0.14, 0.04, -0.1) * slash;
+        let rot = Quat::from_rotation_y(-0.03 + 0.65 * inspect + 1.1 * slash)
+            * Quat::from_rotation_x(0.12 * a.kick + 0.15 * reload + 0.2 * bolt - 0.6 * a.deploy)
+            * Quat::from_rotation_z(0.45 * reload + 0.5 * inspect - 0.8 * slash + 0.35 * bolt);
+        (pos, rot)
     }
 
-    pub fn update_viewmodel(&mut self, ctx: &mut Context, eye: Vec3, rot: Quat, weapon: WeaponKind, visible: bool, a: &VmAnim) {
-        let bob = Vec3::new(a.bob_phase.sin() * 0.008, -a.bob_phase.sin().abs() * 0.01, 0.0) * a.bob_amount;
-        let reload = (a.reload * std::f32::consts::PI).sin();
-        let anim_off = bob
-            + Vec3::new(-a.sway.x * 0.02, a.sway.y * 0.02 - 0.18 * reload - 0.25 * a.deploy + 0.015 * a.air, 0.06 * a.kick);
-        let anim_rot = Quat::from_rotation_x(0.12 * a.kick - 0.7 * reload) * Quat::from_rotation_z(0.25 * reload);
-        for part in &self.viewmodel {
-            if let Ok((tr, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(part.entity) {
-                r.visible = visible && part.weapon == weapon;
-                let local = anim_rot * part.offset + anim_off;
-                *tr = Transform::from_translation(eye + rot * local).with_rotation(rot * anim_rot * part.rot).with_scale(part.scale);
+    /// Muzzle position in camera space (without animation).
+    pub fn muzzle_offset(&self, w: WeaponKind) -> Vec3 {
+        let (pos, rot) = Self::vm_gun(w, &VmAnim::default());
+        pos + rot * self.weapons[&w].model.muzzle
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_viewmodel(&mut self, ctx: &mut Context, eye: Vec3, cam: Quat, weapon: WeaponKind, outfit: Outfit, visible: bool, a: &VmAnim) {
+        if self.vm.outfit != Some(outfit) {
+            let (upper, fore) = models::fp_arm(outfit);
+            let (hu, hf) = (ctx.renderer.add_mesh(&upper), ctx.renderer.add_mesh(&fore));
+            for (e, h) in [(self.vm.upper[0], hu), (self.vm.upper[1], hu), (self.vm.fore[0], hf), (self.vm.fore[1], hf)] {
+                if let Ok(r) = ctx.world.query_one_mut::<&mut MeshRenderer>(e) {
+                    r.mesh = h;
+                }
             }
+            self.vm.outfit = Some(outfit);
+        }
+        let w = &self.weapons[&weapon];
+        let (gpos, grot) = Self::vm_gun(weapon, a);
+        let to_cam = |p: Vec3| gpos + grot * p;
+        // Magazine drops out and comes back during the reload.
+        let mag_drop = if a.reload > 0.0 { ((a.reload - 0.15) / 0.3).clamp(0.0, 1.0) * (1.0 - ((a.reload - 0.6) / 0.25).clamp(0.0, 1.0)) } else { 0.0 };
+        let mag_local = w.model.mag_pos - Vec3::Y * (mag_drop * 0.25);
+        let grip = to_cam(Vec3::new(0.0, -0.045, 0.0));
+        let support = match w.model.support {
+            Some(_) if a.reload > 0.0 => Some(to_cam(mag_local - Vec3::Y * 0.06)),
+            Some(s) => Some(to_cam(s)),
+            None => None,
+        };
+        let world = |p: Vec3| eye + cam * p;
+        let set = |ctx: &mut Context, e: Entity, pos: Vec3, rot: Quat, mesh: Option<MeshHandle>, vis: bool| {
+            if let Ok((tr, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(e) {
+                *tr = Transform::from_translation(world(pos)).with_rotation(cam * rot);
+                r.visible = vis;
+                if let Some(m) = mesh {
+                    r.mesh = m;
+                }
+            }
+        };
+        set(ctx, self.vm.gun, gpos, grot, Some(w.body), visible);
+        set(ctx, self.vm.mag, to_cam(mag_local), grot, w.mag, visible && w.mag.is_some());
+        let fwd = grot * Vec3::NEG_Z;
+        for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+            let shoulder = if side > 0.0 { Vec3::new(0.26, -0.44, -0.04) } else { Vec3::new(-0.1, -0.44, -0.2) };
+            let target = if side > 0.0 { Some(grip) } else { support };
+            let (Some(target), true) = (target, visible) else {
+                set(ctx, self.vm.upper[i], Vec3::ZERO, Quat::IDENTITY, None, false);
+                set(ctx, self.vm.fore[i], Vec3::ZERO, Quat::IDENTITY, None, false);
+                continue;
+            };
+            let elbow = two_bone_ik(shoulder, target, FP_UPPER, FP_FORE, Vec3::new(side, -1.0, 0.2));
+            let hand = elbow + (target - elbow).normalize_or(Vec3::NEG_Y) * FP_FORE;
+            set(ctx, self.vm.upper[i], shoulder, bone_rotation(shoulder, elbow, fwd), None, true);
+            set(ctx, self.vm.fore[i], elbow, bone_rotation(elbow, hand, fwd), None, true);
         }
     }
 
-    fn spawn_effect(&mut self, ctx: &mut Context, bundle: impl rust_engine::hecs::DynamicBundle, ttl: f32, fade_light: bool) {
+    /// Shell ejected by the local player's gun.
+    pub fn local_shell(&mut self, ctx: &mut Context, eye: Vec3, cam: Quat, weapon: WeaponKind) {
+        if weapon == WeaponKind::Knife {
+            return;
+        }
+        let (gpos, grot) = Self::vm_gun(weapon, &VmAnim::default());
+        let at = eye + cam * (gpos + grot * self.weapons[&weapon].model.eject);
+        let vel = cam * Vec3::new(1.4 + self.rand(), 1.2 + self.rand() * 0.6, 0.3);
+        self.spawn_shell(ctx, at, vel);
+    }
+
+    // -------------------------------------------------------------- effects
+
+    fn spawn_effect(&mut self, ctx: &mut Context, bundle: impl rust_engine::hecs::DynamicBundle, ttl: f32, kind: EffectKind) {
         let entity = ctx.world.spawn(bundle);
-        self.effects.push(Effect { entity, ttl, fade_light });
+        self.effects.push(Effect { entity, ttl, kind });
+    }
+
+    fn spawn_shell(&mut self, ctx: &mut Context, at: Vec3, vel: Vec3) {
+        if self.effects.iter().filter(|e| matches!(e.kind, EffectKind::Shell { .. })).count() > 40 {
+            return;
+        }
+        let spin = Vec3::new(self.rand() * 20.0, self.rand() * 30.0, 10.0);
+        let r = MeshRenderer::new(self.shell_mesh, Material::color(1.0, 1.0, 1.0).with_metallic(0.8).with_roughness(0.3)).without_shadows();
+        self.spawn_effect(ctx, (Transform::from_translation(at), r), 1.6, EffectKind::Shell { vel, spin });
     }
 
     pub fn tracer(&mut self, ctx: &mut Context, from: Vec3, to: Vec3, color: Vec3) {
@@ -365,20 +695,26 @@ impl Visuals {
         let rot = Quat::from_rotation_arc(Vec3::NEG_Z, d / len);
         let t = Transform::from_translation(from + d * 0.5).with_rotation(rot).with_scale(Vec3::new(0.012, 0.012, len));
         let m = Material { base_color: color.extend(1.0), ..Default::default() }.unlit();
-        self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, m).without_shadows()), 0.06, false);
+        self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, m).without_shadows()), 0.06, EffectKind::Static);
     }
 
-    pub fn muzzle_flash(&mut self, ctx: &mut Context, at: Vec3) {
-        let m = Material { base_color: Vec4::new(1.0, 0.75, 0.35, 1.0), ..Default::default() }.unlit();
+    /// Star-shaped muzzle flash facing along `dir`, with a light.
+    pub fn muzzle_flash(&mut self, ctx: &mut Context, at: Vec3, dir: Vec3) {
+        let hot = Material { base_color: Vec4::new(1.0, 0.82, 0.45, 1.0), ..Default::default() }.unlit();
+        let core = Material { base_color: Vec4::new(1.0, 0.97, 0.85, 1.0), ..Default::default() }.unlit();
+        let face = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize_or(Vec3::NEG_Z));
+        let roll = self.rand() * std::f32::consts::PI;
+        for k in 0..3 {
+            let r = face * Quat::from_rotation_z(roll + k as f32 * 1.047);
+            let t = Transform::from_translation(at + dir * 0.04).with_rotation(r).with_scale(Vec3::new(0.2, 0.025, 0.02));
+            self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, hot).without_shadows()), 0.04, EffectKind::Static);
+        }
+        let t = Transform::from_translation(at + dir * 0.06).with_rotation(face).with_scale(Vec3::new(0.06, 0.06, 0.16));
         self.spawn_effect(
             ctx,
-            (
-                Transform::from_translation(at).with_uniform_scale(0.1),
-                MeshRenderer::new(self.meshes.sphere, m).without_shadows(),
-                PointLight { color: Vec3::new(1.0, 0.7, 0.35), intensity: 12.0, range: 6.0 },
-            ),
+            (t, MeshRenderer::new(self.meshes.sphere, core).without_shadows(), PointLight { color: Vec3::new(1.0, 0.7, 0.35), intensity: 12.0, range: 6.0 }),
             0.045,
-            true,
+            EffectKind::FadeLight,
         );
     }
 
@@ -397,38 +733,88 @@ impl Visuals {
         let spark = Material { base_color: Vec4::new(1.0, 0.85, 0.5, 1.0), ..Default::default() }.unlit();
         self.spawn_effect(
             ctx,
-            (Transform::from_translation(at + normal * 0.05).with_uniform_scale(0.07), MeshRenderer::new(self.meshes.sphere, spark).without_shadows()),
-            0.07,
-            false,
+            (Transform::from_translation(at + normal * 0.05).with_uniform_scale(0.06), MeshRenderer::new(self.meshes.sphere, spark).without_shadows()),
+            0.06,
+            EffectKind::Static,
         );
+        // Dust puffs drifting off the surface.
+        for _ in 0..2 {
+            let jitter = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5) * 0.4;
+            let dust = Material::color(0.62, 0.58, 0.52).with_roughness(1.0);
+            let life = 0.35 + self.rand() * 0.2;
+            self.spawn_effect(
+                ctx,
+                (Transform::from_translation(at + normal * 0.06).with_uniform_scale(0.03), MeshRenderer::new(self.meshes.sphere, dust).without_shadows()),
+                life,
+                EffectKind::Puff { age: 0.0, life, from: 0.04, to: 0.16, vel: (normal + jitter) * 0.8 },
+            );
+        }
     }
 
     pub fn blood(&mut self, ctx: &mut Context, at: Vec3, headshot: bool) {
-        let m = Material { base_color: Vec4::new(0.7, 0.02, 0.02, 1.0), ..Default::default() }.unlit();
-        let s = if headshot { 0.28 } else { 0.16 };
-        self.spawn_effect(
-            ctx,
-            (Transform::from_translation(at).with_uniform_scale(s), MeshRenderer::new(self.meshes.sphere, m).without_shadows()),
-            0.12,
-            false,
-        );
+        let m = Material { base_color: Vec4::new(0.6, 0.02, 0.02, 1.0), ..Default::default() }.unlit();
+        let count = if headshot { 5 } else { 3 };
+        for _ in 0..count {
+            let jitter = Vec3::new(self.rand() - 0.5, self.rand() * 0.6, self.rand() - 0.5);
+            let life = 0.25 + self.rand() * 0.15;
+            self.spawn_effect(
+                ctx,
+                (Transform::from_translation(at).with_uniform_scale(0.05), MeshRenderer::new(self.meshes.sphere, m).without_shadows()),
+                life,
+                EffectKind::Puff { age: 0.0, life, from: 0.07, to: 0.02, vel: jitter * 2.0 },
+            );
+        }
     }
 
-    pub fn update_effects(&mut self, ctx: &mut Context, dt: f32) {
+    pub fn update_effects(&mut self, ctx: &mut Context, world: Option<&CollisionWorld>, dt: f32) {
         let mut i = 0;
         while i < self.effects.len() {
             self.effects[i].ttl -= dt;
             if self.effects[i].ttl <= 0.0 {
                 let e = self.effects.swap_remove(i);
                 let _ = ctx.world.despawn(e.entity);
-            } else {
-                if self.effects[i].fade_light {
-                    if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(self.effects[i].entity) {
+                continue;
+            }
+            let entity = self.effects[i].entity;
+            match &mut self.effects[i].kind {
+                EffectKind::Static => {}
+                EffectKind::FadeLight => {
+                    if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(entity) {
                         l.intensity *= 0.7;
                     }
                 }
-                i += 1;
+                EffectKind::Puff { age, life, from, to, vel } => {
+                    *age += dt;
+                    let k = (*age / *life).min(1.0);
+                    let scale = *from + (*to - *from) * k;
+                    if let Ok(t) = ctx.world.query_one_mut::<&mut Transform>(entity) {
+                        t.translation += *vel * dt;
+                        t.scale = Vec3::splat(scale);
+                    }
+                    *vel *= (-dt * 3.0).exp();
+                }
+                EffectKind::Shell { vel, spin } => {
+                    vel.y -= 9.0 * dt;
+                    if let Ok(t) = ctx.world.query_one_mut::<&mut Transform>(entity) {
+                        let next = t.translation + *vel * dt;
+                        // Bounce off the level.
+                        if let Some(w) = world {
+                            let tr = w.trace_ray(t.translation, next);
+                            if tr.fraction < 1.0 {
+                                *vel = (*vel - tr.normal * 1.6 * vel.dot(tr.normal)) * 0.35;
+                                *spin *= 0.5;
+                                t.translation = tr.end + tr.normal * 0.006;
+                            } else {
+                                t.translation = next;
+                            }
+                        } else {
+                            t.translation = next;
+                        }
+                        t.rotation = (Quat::from_scaled_axis(*spin * dt) * t.rotation).normalize();
+                    }
+                }
             }
+            i += 1;
         }
     }
 }
