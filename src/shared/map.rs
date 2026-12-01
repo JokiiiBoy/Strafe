@@ -6,6 +6,7 @@
 //! name  Arena
 //! sun   dx dy dz                      # direction sunlight travels
 //! color r g b                         # sRGB color for the following brushes
+//! tex   name [tile_meters]            # texture for the following brushes (`tex none` clears)
 //! box   x0 y0 z0  x1 y1 z1            # axis-aligned box between two corners
 //! ramp  x0 y0 z0  x1 y1 z1  +x        # wedge rising toward +x / -x / +z / -z
 //! ridge x0 y0 z0  x1 y1 z1  x         # surf ramp: prism with its ridge along x or z
@@ -21,6 +22,8 @@ use rust_engine::glam::Vec3;
 pub struct MapBrush {
     pub brush: Brush,
     pub color: [f32; 3],
+    /// Texture name and tile size in meters.
+    pub texture: Option<(String, f32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +82,7 @@ impl Map {
             source: source.to_string(),
         };
         let mut color = [0.6, 0.6, 0.6];
+        let mut texture: Option<(String, f32)> = None;
         for (n, raw) in source.lines().enumerate() {
             let line = raw.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -105,9 +109,21 @@ impl Map {
                     let v = nums(3)?;
                     color = [v[0], v[1], v[2]];
                 }
+                "tex" => {
+                    texture = match rest.first() {
+                        None | Some(&"none") => None,
+                        Some(name) => {
+                            let tile = match rest.get(1) {
+                                Some(t) => t.parse::<f32>().map_err(|_| err("bad tile size"))?.max(0.05),
+                                None => 2.0,
+                            };
+                            Some((name.to_string(), tile))
+                        }
+                    };
+                }
                 "box" => {
                     let (a, b) = corners(&nums(6)?);
-                    map.brushes.push(MapBrush { brush: Brush::cuboid(a, b), color });
+                    map.brushes.push(MapBrush { brush: Brush::cuboid(a, b), color, texture: texture.clone() });
                 }
                 "ramp" => {
                     let (a, b) = corners(&nums(6)?);
@@ -118,7 +134,7 @@ impl Map {
                         Some("-z") => Axis::NegZ,
                         _ => return Err(err("ramp direction must be +x, -x, +z or -z")),
                     };
-                    map.brushes.push(MapBrush { brush: Brush::ramp(a, b, axis), color });
+                    map.brushes.push(MapBrush { brush: Brush::ramp(a, b, axis), color, texture: texture.clone() });
                 }
                 "ridge" => {
                     let (a, b) = corners(&nums(6)?);
@@ -127,7 +143,7 @@ impl Map {
                         Some("z") => false,
                         _ => return Err(err("ridge axis must be x or z")),
                     };
-                    map.brushes.push(MapBrush { brush: Brush::ridge(a, b, along_x), color });
+                    map.brushes.push(MapBrush { brush: Brush::ridge(a, b, along_x), color, texture: texture.clone() });
                 }
                 "spawn" => {
                     let v = nums(4)?;

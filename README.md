@@ -4,7 +4,7 @@ A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf
 
 Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), the open-source engine (MIT) that anyone can use for their own games. STRAFE itself is a separate, private project that pulls the engine in as a git dependency.
 
-![Team rounds](docs/rounds.png)
+![Old-school look](docs/retro.png)
 
 ## Quick start (Linux)
 
@@ -104,6 +104,22 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | Esc | menu: resume, team, settings, disconnect |
 | F11 | fullscreen |
 
+## Old-school look
+
+STRAFE is made to look like a late-90s / early-2000s shooter:
+
+- **Low-resolution rendering** with chunky pixels (pixel size 1–6x, default 3x).
+- A **limited color palette with ordered dithering**, like 16-bit color.
+- **Pixel-art textures** (64x64, nearest-neighbour, 16-bit color depth), generated in code: dusty floor tiles, sandstone, brick, concrete, plaster, X-braced crates, rusty diamond-plate metal, wood planks, hazard stripes, purple tech panels. Characters and guns get a grime layer.
+- **No anti-aliasing**, **hard blocky shadows**, warm sun and **dusty haze** in the distance.
+- The classic **amber HUD** numbers.
+
+Toggle it under *Settings → Retro filter* (or the Esc menu) and pick a pixel size. With the filter off, the textures, fog and hard shadows remain. The low resolution also makes the game run faster.
+
+![Textures](docs/textures.png)
+
+Maps choose textures per brush with `tex <name> [tile size in meters]` (see [Making maps](#making-maps)).
+
 ## Models and animation
 
 ![Characters](docs/models.png)
@@ -196,7 +212,9 @@ Test bad connections with `--lag 100 --loss 5`.
 Maps are plain text built from convex brushes. See [`maps/arena.map`](maps/arena.map) and the format notes in [`src/shared/map.rs`](src/shared/map.rs):
 
 ```text
-color 0.55 0.35 0.85
+tex tech 2                       # texture, repeating every 2 m (dustfloor, concrete, brick,
+                                 # sandstone, plaster, crate, metal, wood, hazard, tech, darkmetal)
+color 1 1 1                      # tint (multiplies the texture)
 ridge 2 0 26   34 7 36  x        # 54 degree surf ramp
 ramp  22 0 -2.5  28 2.5 2.5 -x   # launch ramp
 box   -12 0 -7  -11.8 2.6 -1     # thin panel: wallbang spot
@@ -231,6 +249,7 @@ src/
     ├── settings.rs    saved player settings
     ├── models.rs      procedural character and weapon models, IK helpers
     ├── visuals.rs     animation rig, player models, first-person arms and gun, effects
+    ├── textures.rs    procedural pixel-art textures
     ├── hud.rs         crosshair, scope, kill feed, team scores, scoreboard
     └── sounds.rs      synthesized sound effects
 deploy/                server.cfg, systemd service, install script, Dockerfile

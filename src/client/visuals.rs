@@ -70,12 +70,11 @@ fn weapon_handles(ctx: &mut Context) -> HashMap<WeaponKind, WeaponHandles> {
         .collect()
 }
 
-fn model_material() -> Material {
-    Material::color(1.0, 1.0, 1.0).with_roughness(0.65)
-}
-
-fn gun_material() -> Material {
-    Material::color(1.0, 1.0, 1.0).with_roughness(0.4).with_metallic(0.35)
+/// Materials for characters and guns: vertex colors times a grime layer.
+#[derive(Clone, Copy)]
+struct ModelMaterials {
+    body: Material,
+    gun: Material,
 }
 
 // ------------------------------------------------------------------ players
@@ -308,6 +307,8 @@ enum EffectKind {
 
 pub struct Visuals {
     pub meshes: Meshes,
+    textures: HashMap<String, TextureHandle>,
+    mats: ModelMaterials,
     characters: HashMap<Outfit, CharacterHandles>,
     weapons: HashMap<WeaponKind, WeaponHandles>,
     shell_mesh: MeshHandle,
@@ -322,6 +323,23 @@ impl Visuals {
     pub fn new(ctx: &mut Context) -> Self {
         let meshes = Meshes { cube: ctx.renderer.add_mesh(&Mesh::cube()), sphere: ctx.renderer.add_mesh(&Mesh::sphere(16, 10)) };
         let weapons = weapon_handles(ctx);
+        let mut textures = HashMap::new();
+        for name in super::textures::NAMES {
+            let px = super::textures::texture(name);
+            let size = super::textures::SIZE as u32;
+            if let Some(h) = ctx.renderer.add_texture(&px, size, size) {
+                textures.insert(name.to_string(), h);
+            }
+        }
+        let mut body = Material::color(1.0, 1.0, 1.0).with_roughness(0.8);
+        let mut gun = Material::color(1.0, 1.0, 1.0).with_roughness(0.45).with_metallic(0.35);
+        if let Some(&t) = textures.get("grime") {
+            body = body.with_texture(t);
+        }
+        if let Some(&t) = textures.get("gunmetal") {
+            gun = gun.with_texture(t);
+        }
+        let mats = ModelMaterials { body, gun };
         let mut shell = Mesh::default();
         shell.add_box(Vec3::ZERO, Vec3::new(0.012, 0.012, 0.035), Quat::IDENTITY, srgb(0.85, 0.65, 0.25));
         let shell_mesh = ctx.renderer.add_mesh(&shell);
@@ -332,14 +350,16 @@ impl Visuals {
         };
         let rifle = weapons[&WeaponKind::Rifle].body;
         let vm = Viewmodel {
-            gun: hidden(ctx, rifle, gun_material()),
-            mag: hidden(ctx, rifle, gun_material()),
-            upper: [hidden(ctx, meshes.cube, model_material()), hidden(ctx, meshes.cube, model_material())],
-            fore: [hidden(ctx, meshes.cube, model_material()), hidden(ctx, meshes.cube, model_material())],
+            gun: hidden(ctx, rifle, mats.gun),
+            mag: hidden(ctx, rifle, mats.gun),
+            upper: [hidden(ctx, meshes.cube, mats.body), hidden(ctx, meshes.cube, mats.body)],
+            fore: [hidden(ctx, meshes.cube, mats.body), hidden(ctx, meshes.cube, mats.body)],
             outfit: None,
         };
         Self {
             meshes,
+            textures,
+            mats,
             characters: HashMap::new(),
             weapons,
             shell_mesh,
@@ -363,29 +383,47 @@ impl Visuals {
         for e in old {
             let _ = ctx.world.despawn(e);
         }
-        let mut groups: Vec<([f32; 3], Mesh)> = Vec::new();
+        // One mesh per (color, texture) group.
+        type Key = ([f32; 3], Option<(String, f32)>);
+        let mut groups: Vec<(Key, Mesh)> = Vec::new();
         for b in &map.brushes {
             let mesh = b.brush.mesh();
-            let group = match groups.iter_mut().find(|(c, _)| *c == b.color) {
+            let key: Key = (b.color, b.texture.clone());
+            let group = match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some(g) => g,
                 None => {
-                    groups.push((b.color, Mesh::default()));
+                    groups.push((key, Mesh::default()));
                     groups.last_mut().unwrap()
                 }
             };
             group.1.append(&mesh, Mat4::IDENTITY, Vec4::ONE);
         }
-        for (c, mesh) in groups {
+        for ((c, tex), mesh) in groups {
             let handle = ctx.renderer.add_mesh(&mesh);
-            let material = Material::color(c[0], c[1], c[2]).with_roughness(0.85).with_grid(0.75, 1.0);
+            let base = Material::color(c[0], c[1], c[2]).with_roughness(0.95);
+            let material = match tex.and_then(|(name, tile)| self.textures.get(&name).map(|t| (*t, tile))) {
+                Some((t, tile)) => base.with_world_texture(t, tile),
+                None => base.with_roughness(0.85).with_grid(0.75, 1.0),
+            };
             ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(handle, material), MapTag));
         }
         for l in &map.lights {
             ctx.world.spawn((Transform::from_translation(l.pos), PointLight { color: l.color, intensity: l.intensity, range: l.range }, MapTag));
         }
-        ctx.lighting.sun_direction = map.sun;
-        ctx.lighting.shadow_extent = 35.0;
-        ctx.lighting.sun_intensity = 3.2;
+        // Old-school look: warm sun, hard shadows, dusty haze.
+        let l = &mut ctx.lighting;
+        l.sun_direction = map.sun;
+        l.shadow_extent = 35.0;
+        l.sun_intensity = 3.0;
+        l.sun_color = Vec3::new(1.0, 0.88, 0.7);
+        l.ambient_sky = Vec3::new(0.6, 0.62, 0.7);
+        l.ambient_ground = Vec3::new(0.38, 0.3, 0.22);
+        l.ambient_intensity = 0.5;
+        l.sky_zenith = Vec3::new(0.16, 0.3, 0.6);
+        l.sky_horizon = Vec3::new(0.72, 0.64, 0.5);
+        l.fog_color = Vec3::new(0.62, 0.56, 0.45);
+        l.fog_density = 0.011;
+        l.soft_shadows = false;
     }
 
     fn character(&mut self, ctx: &mut Context, outfit: Outfit) -> &CharacterHandles {
@@ -418,10 +456,10 @@ impl Visuals {
         let rifle = self.weapons[&WeaponKind::Rifle].body;
         let mut parts = [Entity::DANGLING; PARTS];
         for (i, mesh) in meshes.into_iter().enumerate() {
-            parts[i] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(mesh, model_material())));
+            parts[i] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(mesh, self.mats.body)));
         }
-        parts[P_GUN] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(rifle, gun_material())));
-        parts[P_MAG] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(rifle, gun_material())));
+        parts[P_GUN] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(rifle, self.mats.gun)));
+        parts[P_MAG] = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(rifle, self.mats.gun)));
         self.players.insert(
             id,
             PlayerModel {

@@ -307,7 +307,7 @@ impl Menu {
     fn settings(&mut self, g: &mut Gui, settings: &mut Settings) -> MenuAction {
         let s = g.s;
         let (x, y0, pw) = (44.0 * s, 150.0 * s, 520.0 * s);
-        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 230.0 * s);
+        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 320.0 * s);
         g.label(x, y0, 18.0, TEXT, "SETTINGS");
         if settings_steppers(g, x, y0 + 44.0 * s, pw, settings) {
             settings.save();
@@ -334,6 +334,16 @@ pub fn settings_steppers(g: &mut Gui, x: f32, y: f32, w: f32, settings: &mut Set
     let d = g.stepper(x, y + 88.0 * s, w, "VOLUME", &format!("{:.0}%", settings.volume * 100.0));
     if d != 0 {
         settings.volume = (settings.volume + d as f32 * 0.1).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let d = g.stepper(x, y + 132.0 * s, w, "RETRO FILTER", if settings.retro { "ON" } else { "OFF" });
+    if d != 0 {
+        settings.retro = !settings.retro;
+        changed = true;
+    }
+    let d = g.stepper(x, y + 176.0 * s, w, "PIXEL SIZE", &format!("{}x", settings.pixel_size));
+    if d != 0 {
+        settings.pixel_size = (settings.pixel_size as i32 + d).clamp(1, 6) as u32;
         changed = true;
     }
     changed

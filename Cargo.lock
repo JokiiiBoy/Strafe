@@ -1872,8 +1872,8 @@ dependencies = [
 
 [[package]]
 name = "rust_engine"
-version = "0.2.0"
-source = "git+https://github.com/JokiiiBoy/Rust-Engine?branch=main#b55fff0c7a3a53c0b22360367be830633e0be0b2"
+version = "0.3.0"
+source = "git+https://github.com/JokiiiBoy/Rust-Engine?branch=main#36133e2e412a9f8388770f5ad0cc4c90f1bf753f"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2131,6 +2131,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "env_logger",
+ "image",
  "log",
  "rust_engine",
  "serde",

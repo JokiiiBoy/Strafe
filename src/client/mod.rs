@@ -5,6 +5,7 @@ mod menu;
 mod models;
 mod settings;
 mod sounds;
+mod textures;
 mod visuals;
 mod widgets;
 
@@ -1104,7 +1105,7 @@ impl ClientGame {
         let s = g.s;
         let size = g.size();
         g.ui.rect(0.0, 0.0, size.x, size.y, [0.0, 0.0, 0.0, 0.5]);
-        let (pw, ph) = (440.0 * s, 470.0 * s);
+        let (pw, ph) = (440.0 * s, 560.0 * s);
         let (x, y0) = (size.x * 0.5 - pw * 0.5, size.y * 0.5 - ph * 0.5);
         g.panel(x, y0, pw, ph);
         let ix = x + 24.0 * s;
@@ -1131,7 +1132,7 @@ impl ClientGame {
         if menu::settings_steppers(&mut g, ix, y, iw, &mut self.settings) {
             self.settings.save();
         }
-        y += 140.0 * s;
+        y += 230.0 * s;
         let label = if self.hosted.is_some() { "END GAME" } else { "DISCONNECT" };
         if g.button(ix, y, iw, 38.0 * s, label) {
             leave = true;
@@ -1164,7 +1165,7 @@ impl Game for ClientGame {
             Some(Startup::Host(cfg)) => self.host(ctx, cfg),
             Some(Startup::Connect { addr, password }) => self.connect(ctx, addr, password),
             Some(Startup::Showcase) => {
-                let stage = "name Showcase\nsun -0.5 -1 -0.7\ncolor 0.42 0.44 0.48\nbox -30 -1 -30 30 0 30\n";
+                let stage = "name Showcase\nsun -0.5 -1 -0.7\ntex dustfloor 2\ncolor 1 1 1\nbox -30 -1 -30 30 0 30\n";
                 let _ = self.load_map(ctx, stage);
                 self.phase = Phase::Showcase { t: 0.0, orbit: -1.2, dist: 9.0, focus: None };
             }
@@ -1174,6 +1175,7 @@ impl Game for ClientGame {
 
     fn update(&mut self, ctx: &mut Context) {
         let dt = ctx.time.delta();
+        ctx.renderer.post = self.settings.post();
         self.clock += dt as f64;
         self.server_time += dt as f64;
         self.socket.flush();

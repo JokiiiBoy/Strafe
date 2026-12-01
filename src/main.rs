@@ -209,6 +209,21 @@ fn main() -> anyhow::Result<()> {
     let sim = NetSim { latency_ms: args.lag, jitter_ms: args.lag * 0.1, loss: args.loss / 100.0 };
     let client = ClientGame::new(settings, startup, sim)?;
     let (width, height) = args.res.unwrap_or((1600, 900));
-    let config = rust_engine::EngineConfig { title: "STRAFE".into(), width, height, vsync: false, show_stats: false, fullscreen: args.fullscreen };
+    let config = rust_engine::EngineConfig {
+        title: "STRAFE".into(),
+        width,
+        height,
+        vsync: false,
+        show_stats: false,
+        fullscreen: args.fullscreen,
+        // Old-school rendering: crisp edges, pixel-art textures, blocky shadows.
+        renderer: rust_engine::renderer::RendererConfig {
+            msaa: false,
+            pixel_art_textures: true,
+            shadow_map_size: 1024,
+            texture_size: 64,
+            max_textures: 32,
+        },
+    };
     rust_engine::run(config, client)
 }

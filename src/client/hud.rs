@@ -96,6 +96,9 @@ pub fn color_for(mode: GameMode, team: Team, id: u8) -> [f32; 3] {
 }
 
 const CROSSHAIR: Color = [0.3, 1.0, 0.4, 0.9];
+/// The classic amber HUD color.
+const AMBER: Color = [1.0, 0.66, 0.1, 0.92];
+const LOW: Color = [1.0, 0.25, 0.15, 0.95];
 
 fn with_alpha(c: [f32; 3], a: f32) -> Color {
     [c[0], c[1], c[2], a]
@@ -184,40 +187,38 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     let panel = [0.0, 0.0, 0.0, 0.45];
-    // ---- health (bottom left) ----
+    // ---- health (bottom left), classic amber numbers without boxes ----
     if v.alive {
-        let hc = if v.health > 50 { [1.0, 1.0, 1.0, 1.0] } else if v.health > 20 { [1.0, 0.8, 0.3, 1.0] } else { [1.0, 0.3, 0.25, 1.0] };
-        ui.rect(16.0 * s, h - 64.0 * s, 170.0 * s, 48.0 * s, panel);
-        ui.text_shadow(28.0 * s, h - 52.0 * s, 24.0 * s, [1.0, 0.4, 0.35, 1.0], "+");
-        ui.text_shadow(60.0 * s, h - 54.0 * s, 28.0 * s, hc, &format!("{}", v.health.max(0)));
+        let hc = if v.health > 25 { AMBER } else { LOW };
+        ui.text_shadow(24.0 * s, h - 56.0 * s, 32.0 * s, hc, "+");
+        ui.text_shadow(62.0 * s, h - 56.0 * s, 32.0 * s, hc, &format!("{}", v.health.max(0)));
 
         // ---- ammo (bottom right) ----
-        ui.rect(w - 236.0 * s, h - 64.0 * s, 220.0 * s, 48.0 * s, panel);
         let def = v.weapon.def();
         if def.mag > 0 {
-            let ammo_color = if v.mag == 0 { [1.0, 0.3, 0.25, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+            let ammo_color = if v.mag == 0 { LOW } else { AMBER };
             let mag = if v.reloading { "--".to_string() } else { format!("{}", v.mag) };
-            ui.text_right(w - 110.0 * s, h - 54.0 * s, 28.0 * s, ammo_color, &mag);
-            ui.text_shadow(w - 100.0 * s, h - 46.0 * s, 16.0 * s, [0.75, 0.75, 0.75, 1.0], &format!("/ {}", v.reserve));
+            ui.text_right(w - 132.0 * s, h - 56.0 * s, 32.0 * s, ammo_color, &mag);
+            ui.text_shadow(w - 120.0 * s, h - 56.0 * s, 32.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.55], "|");
+            ui.text_shadow(w - 92.0 * s, h - 48.0 * s, 20.0 * s, AMBER, &format!("{}", v.reserve));
         }
-        ui.text_right(w - 24.0 * s, h - 82.0 * s, 14.0 * s, [0.85, 0.85, 0.85, 1.0], def.name);
+        ui.text_right(w - 24.0 * s, h - 82.0 * s, 12.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.8], def.name);
         if v.reloading {
-            ui.text_centered(cx, cy + 40.0 * s, 14.0 * s, [1.0, 0.85, 0.4, 1.0], "RELOADING");
+            ui.text_centered(cx, cy + 40.0 * s, 14.0 * s, AMBER, "RELOADING");
         }
     }
 
     // ---- speedometer (bottom center) ----
     let sc = hud.speed_color;
-    let speed_col = if sc > 0.0 { [0.4, 1.0, 0.5, 1.0] } else if sc < 0.0 { [1.0, 0.45, 0.4, 1.0] } else { [1.0, 1.0, 1.0, 0.9] };
+    let speed_col = if sc > 0.0 { [0.4, 1.0, 0.5, 0.95] } else if sc < 0.0 { [1.0, 0.45, 0.4, 0.95] } else { AMBER };
     ui.text_centered(cx, h - 50.0 * s, 22.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
-    ui.text_centered(cx, h - 24.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], "UPS");
+    ui.text_centered(cx, h - 24.0 * s, 10.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.7], "UPS");
 
     // ---- top center: timer and team scores ----
     let mins = (v.time_left.max(0.0) / 60.0) as u32;
     let secs = v.time_left.max(0.0) as u32 % 60;
     let clock = format!("{mins}:{secs:02}");
-    ui.rect(cx - 50.0 * s, 8.0 * s, 100.0 * s, 30.0 * s, panel);
-    ui.text_centered(cx, 15.0 * s, 16.0 * s, [1.0, 1.0, 1.0, 1.0], &clock);
+    ui.text_centered(cx, 15.0 * s, 18.0 * s, AMBER, &clock);
     if v.mode.is_team() {
         let (left, right, sub) = match v.mode {
             GameMode::Rounds => (

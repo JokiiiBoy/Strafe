@@ -16,6 +16,10 @@ pub struct Settings {
     pub host_bots: usize,
     pub host_skill: f32,
     pub host_password: String,
+    /// Old-school filter: low resolution, limited palette, dithering.
+    pub retro: bool,
+    /// Size of one "pixel" in screen pixels when the filter is on.
+    pub pixel_size: u32,
 }
 
 impl Default for Settings {
@@ -31,11 +35,22 @@ impl Default for Settings {
             host_bots: 5,
             host_skill: 0.4,
             host_password: String::new(),
+            retro: true,
+            pixel_size: 3,
         }
     }
 }
 
 impl Settings {
+    /// Post-processing for the current settings.
+    pub fn post(&self) -> rust_engine::renderer::PostSettings {
+        if self.retro {
+            rust_engine::renderer::PostSettings { pixel_size: self.pixel_size, color_levels: 28, dither: 0.8, vignette: 0.3, scanlines: 0.0 }
+        } else {
+            rust_engine::renderer::PostSettings::default()
+        }
+    }
+
     fn path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -60,6 +75,8 @@ impl Settings {
                 "host_bots" => s.host_bots = v.parse().unwrap_or(s.host_bots),
                 "host_skill" => s.host_skill = v.parse().unwrap_or(s.host_skill),
                 "host_password" => s.host_password = v.to_string(),
+                "retro" => s.retro = v != "0" && v != "false",
+                "pixel_size" => s.pixel_size = v.parse::<u32>().unwrap_or(s.pixel_size).clamp(1, 6),
                 _ => {}
             }
         }
@@ -72,7 +89,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "name={}\nsensitivity={}\nfov={}\nvolume={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\n",
+            "name={}\nsensitivity={}\nfov={}\nvolume={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nretro={}\npixel_size={}\n",
             self.name,
             self.sensitivity,
             self.fov,
@@ -82,7 +99,9 @@ impl Settings {
             self.host_mode.short(),
             self.host_bots,
             self.host_skill,
-            self.host_password
+            self.host_password,
+            self.retro as u8,
+            self.pixel_size
         );
         let _ = std::fs::write(path, text);
     }
