@@ -116,6 +116,15 @@ fn obituary(e: &KillFeedEntry) -> &'static str {
         (WeaponKind::Sniper, _) => "got railed by",
         (WeaponKind::Knife, 0) => "was carved up by",
         (WeaponKind::Knife, _) => "was sliced open by",
+        (WeaponKind::Rocket, 0) => "was blown up by",
+        (WeaponKind::Rocket, _) => "ate a rocket from",
+        (WeaponKind::Grenade, 0) => "tripped on a grenade from",
+        (WeaponKind::Grenade, _) => "was shredded by",
+        (WeaponKind::Shock, 0) => "was shocked by",
+        (WeaponKind::Shock, _) => "got zapped by",
+        (WeaponKind::Lightning, 0) => "was electrocuted by",
+        (WeaponKind::Lightning, _) => "was fried by",
+        (WeaponKind::Translocator, _) => "was telefragged by",
     }
 }
 
@@ -251,7 +260,9 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
             let ammo_color = if v.mag == 0 { LOW } else { AMBER };
             let mag = if v.reloading { " --".to_string() } else { format!("{:>3}", v.mag) };
             ui.text_shadow(ax, by + 22.0 * s, 28.0 * s, ammo_color, &mag);
-            ui.text_shadow(ax + 100.0 * s, by + 30.0 * s, 16.0 * s, [0.75, 0.6, 0.4, 1.0], &format!("/{}", v.reserve));
+            if def.reserve > 0 {
+                ui.text_shadow(ax + 100.0 * s, by + 30.0 * s, 16.0 * s, [0.75, 0.6, 0.4, 1.0], &format!("/{}", v.reserve));
+            }
         }
         if v.mode.is_team() && v.my_team != Team::None {
             let c = v.my_team.color();

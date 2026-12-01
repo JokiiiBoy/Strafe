@@ -95,8 +95,10 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | Shift | walk (silent footsteps) |
 | Left mouse | shoot (spectating: next player) |
 | F | inspect weapon |
-| Right mouse | scope (AWP: two zoom levels) |
+| Right mouse | alt-fire: AWP scope, shock ball, recall translocator disc |
 | 1 / 2 / 3 / 4 | AK-47 / Deagle / Knife / AWP |
+| 5 / 6 / 7 / 8 | Rocket Launcher / Grenade Launcher / Shock Rifle / Lightning Gun |
+| 9 or T | Translocator |
 | Q | last weapon |
 | R | reload |
 | Tab | scoreboard |
@@ -176,6 +178,18 @@ Movement is a faithful port of the Quake/Source `pmove` model, using CS:GO's val
 | AWP | 115 | ×4 | 1.6 m | one-shot body, even through thin walls. Close-range noscopes work. **Bullets go through players** |
 | Knife | 55 | – | – | fastest movement |
 
+### Arena weapons
+
+| | Primary | Right-click | Notes |
+|---|---|---|---|
+| Rocket Launcher | rocket, 100 damage with splash | – | **rocket jump**: shoot your feet while jumping. You take 40% of your own splash damage |
+| Grenade Launcher | bouncing grenade, 2.5 s fuse | – | explodes on contact with players |
+| Shock Rifle | instant beam, 45 damage | slow energy ball | **shock combo**: shoot your ball with the beam for a huge 150-damage blast |
+| Lightning Gun | continuous beam, 160 damage/s | – | short range (32 m), no spread |
+| Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
+
+Explosions knock everyone around, including you, so splash weapons are movement tools too. Arena weapons don't reload: they hold all their ammo. Everyone spawns with every weapon.
+
 **Wallbangs**: bullets go through walls up to the gun's penetration depth, losing damage the thicker the wall. The map has thin wooden panels around mid for this. Entry and exit holes appear on both sides.
 
 Accuracy depends on movement: stand still, crouch or counter-strafe for precise shots. Recoil and spread are deterministic per shot, so the tracers you see match what the server hits.
@@ -186,7 +200,10 @@ A kill is worth 100 points, plus a bonus for every trick (tricks stack):
 
 | Trick | How | Bonus |
 |---|---|---|
+| TELEFRAG | translocate into an enemy | +300 |
 | 360 | spin a full turn in the ~0.8 s before the kill | +250 |
+| SHOCK COMBO | kill with a shock combo | +150 |
+| DIRECT HIT | rocket/grenade/ball hits the victim directly | +75 |
 | COLLATERAL | 2+ kills with one AWP bullet | +200 |
 | NOSCOPE | AWP kill without scoping | +150 |
 | AIRBORNE | you're in the air | +100 |

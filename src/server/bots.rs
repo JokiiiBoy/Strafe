@@ -81,12 +81,20 @@ impl Bot {
 
     pub fn pick_weapon(&mut self) -> WeaponKind {
         let r = self.rand();
-        self.want = if r < 0.55 {
+        self.want = if r < 0.3 {
             WeaponKind::Rifle
-        } else if r < 0.8 {
+        } else if r < 0.42 {
             WeaponKind::Sniper
-        } else {
+        } else if r < 0.5 {
             WeaponKind::Pistol
+        } else if r < 0.66 {
+            WeaponKind::Rocket
+        } else if r < 0.76 {
+            WeaponKind::Shock
+        } else if r < 0.88 {
+            WeaponKind::Lightning
+        } else {
+            WeaponKind::Grenade
         };
         self.enemy = None;
         self.want
@@ -114,12 +122,7 @@ impl Bot {
             return cmd;
         }
         if me.weapon.current != self.want {
-            cmd.select = match self.want {
-                WeaponKind::Rifle => 1,
-                WeaponKind::Pistol => 2,
-                WeaponKind::Knife => 3,
-                WeaponKind::Sniper => 4,
-            };
+            cmd.select = self.want.slot();
         }
         let eye = me.mv.eye();
 
@@ -128,6 +131,9 @@ impl Bot {
         let enemy = |p: &&Seen| my_team == crate::shared::rules::Team::None || p.team != my_team;
         for p in players.iter().filter(|p| p.alive && p.id != my_id).filter(enemy) {
             let aim = p.pos + Vec3::Y * if p.ducked { CROUCH_EYE - 0.35 } else { STAND_EYE - 0.4 };
+            // Splash weapons: aim at the feet like a real player.
+            let splash = matches!(me.weapon.current, WeaponKind::Rocket | WeaponKind::Grenade);
+            let aim = if splash { p.pos + Vec3::Y * 0.25 } else { aim };
             let d = aim.distance(eye);
             if d > 70.0 || best.is_some_and(|b| b.0 < d) {
                 continue;

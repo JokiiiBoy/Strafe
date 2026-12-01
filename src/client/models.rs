@@ -300,6 +300,68 @@ pub fn weapon(kind: WeaponKind) -> WeaponModel {
                 eject: v(0.035, 0.07, -0.05),
             }
         }
+        WeaponKind::Rocket => {
+            let olive = srgb(0.34, 0.36, 0.24);
+            m.add_box(v(0.0, 0.07, -0.2), v(0.12, 0.12, 0.86), q(), olive); // tube
+            m.add_box(v(0.0, 0.07, -0.63), v(0.14, 0.14, 0.06), q(), black); // muzzle ring
+            m.add_box(v(0.0, 0.07, 0.24), v(0.13, 0.13, 0.05), q(), black); // exhaust
+            m.add_box(v(0.0, 0.07, -0.655), v(0.06, 0.06, 0.03), q(), srgb(0.7, 0.15, 0.1)); // loaded rocket tip
+            m.add_box(v(0.0, 0.15, -0.25), v(0.03, 0.04, 0.12), q(), black); // sight
+            m.add_box(v(0.0, -0.04, 0.0), v(0.035, 0.1, 0.045), Quat::from_rotation_x(0.25), black); // grip
+            m.add_box(v(0.0, -0.01, -0.33), v(0.03, 0.08, 0.04), q(), black); // front grip
+            for z in [-0.45, -0.05] {
+                m.add_box(v(0.0, 0.07, z), v(0.125, 0.125, 0.02), q(), darker(olive, 0.7)); // bands
+            }
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.07, -0.67), support: Some(v(0.0, -0.03, -0.33)), eject: Vec3::ZERO }
+        }
+        WeaponKind::Grenade => {
+            let brown = srgb(0.36, 0.26, 0.16);
+            m.add_box(v(0.0, 0.06, -0.36), v(0.075, 0.075, 0.42), q(), steel); // barrel
+            m.add_box(v(0.0, 0.06, -0.58), v(0.09, 0.09, 0.03), q(), black); // muzzle
+            m.add_box(v(0.0, 0.03, -0.12), v(0.11, 0.11, 0.12), q(), brown); // drum
+            m.add_box(v(0.0, 0.03, -0.12), v(0.12, 0.04, 0.13), q(), darker(brown, 0.7));
+            m.add_box(v(0.0, -0.045, 0.02), v(0.035, 0.1, 0.045), Quat::from_rotation_x(0.3), black); // grip
+            m.add_box(v(0.0, 0.02, 0.2), v(0.04, 0.08, 0.2), q(), steel); // stock
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.06, -0.6), support: Some(v(0.0, -0.01, -0.3)), eject: Vec3::ZERO }
+        }
+        WeaponKind::Shock => {
+            let white = srgb(0.78, 0.78, 0.84);
+            let glow = srgb(0.75, 0.45, 1.0);
+            m.add_box(v(0.0, 0.05, -0.2), v(0.075, 0.12, 0.62), q(), white); // body
+            m.add_box(v(0.0, 0.12, -0.12), v(0.05, 0.03, 0.4), q(), darker(white, 0.6)); // spine
+            for k in 0..4 {
+                m.add_box(v(0.0, 0.05, -0.32 - k as f32 * 0.07), v(0.085, 0.07, 0.035), q(), glow); // coils
+            }
+            for x in [-0.025, 0.025] {
+                m.add_box(v(x, 0.06, -0.58), v(0.015, 0.03, 0.14), q(), black); // prongs
+            }
+            m.add_box(v(0.0, -0.045, 0.02), v(0.035, 0.1, 0.045), Quat::from_rotation_x(0.3), black); // grip
+            m.add_box(v(0.0, 0.03, 0.17), v(0.05, 0.09, 0.14), q(), white); // stock
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.06, -0.66), support: Some(v(0.0, -0.02, -0.36)), eject: Vec3::ZERO }
+        }
+        WeaponKind::Lightning => {
+            let dark = srgb(0.2, 0.22, 0.28);
+            let glow = srgb(0.5, 0.8, 1.0);
+            m.add_box(v(0.0, 0.04, -0.1), v(0.08, 0.1, 0.36), q(), dark); // body
+            for k in 0..3 {
+                m.add_box(v(0.0, 0.04, -0.3 - k as f32 * 0.06), v(0.09, 0.09, 0.025), q(), glow); // coils
+            }
+            for x in [-0.03, 0.03] {
+                m.add_box(v(x, 0.04, -0.44), v(0.016, 0.016, 0.2), q(), steel); // prongs
+            }
+            m.add_box(v(0.0, -0.045, 0.02), v(0.035, 0.1, 0.045), Quat::from_rotation_x(0.3), black); // grip
+            m.add_box(v(0.0, 0.11, -0.05), v(0.06, 0.04, 0.12), q(), darker(dark, 0.6)); // battery
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.04, -0.55), support: Some(v(0.0, -0.02, -0.26)), eject: Vec3::ZERO }
+        }
+        WeaponKind::Translocator => {
+            let gray = srgb(0.45, 0.47, 0.5);
+            m.add_box(v(0.0, 0.03, -0.06), v(0.06, 0.08, 0.24), q(), gray); // body
+            m.add_box(v(0.0, 0.085, -0.13), v(0.11, 0.02, 0.11), q(), srgb(0.85, 0.3, 0.2)); // loaded disc
+            m.add_box(v(0.0, 0.1, -0.13), v(0.04, 0.012, 0.04), q(), srgb(1.0, 0.9, 0.5)); // disc light
+            m.add_box(v(0.03, 0.09, 0.04), v(0.008, 0.08, 0.008), q(), black); // antenna
+            m.add_box(v(0.0, -0.045, 0.02), v(0.035, 0.1, 0.045), Quat::from_rotation_x(0.3), black); // grip
+            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.06, -0.22), support: None, eject: Vec3::ZERO }
+        }
         WeaponKind::Knife => {
             let blade = srgb(0.78, 0.79, 0.82);
             m.add_box(v(0.0, 0.0, 0.02), v(0.026, 0.032, 0.11), q(), srgb(0.12, 0.12, 0.12)); // handle

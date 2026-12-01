@@ -3,7 +3,7 @@
 use super::movement::MoveConfig;
 use super::player::{PlayerState, UserCmd};
 use super::rules::{GameMode, RoundPhase, Team};
-use super::weapons::WeaponKind;
+use super::weapons::{ProjectileKind, WeaponKind};
 use rust_engine::glam::Vec3;
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,16 @@ pub struct Snapshot {
     /// Team kills in team deathmatch.
     pub team_scores: [i32; 2],
     pub frag_limit: u16,
+    pub projectiles: Vec<NetProjectile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetProjectile {
+    pub id: u16,
+    pub kind: ProjectileKind,
+    pub owner: u8,
+    pub pos: Vec3,
+    pub vel: Vec3,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,8 +119,14 @@ pub mod tricks {
     pub const KNIFE: u16 = 256;
     pub const QUICKSCOPE: u16 = 512;
     pub const WALLBANG: u16 = 1024;
+    pub const TELEFRAG: u16 = 2048;
+    pub const COMBO: u16 = 4096;
+    pub const DIRECT: u16 = 8192;
 
-    pub const ALL: [(u16, &str, i32); 11] = [
+    pub const ALL: [(u16, &str, i32); 14] = [
+        (TELEFRAG, "TELEFRAG", 300),
+        (COMBO, "SHOCK COMBO", 150),
+        (DIRECT, "DIRECT HIT", 75),
         (WALLBANG, "WALLBANG", 100),
         (HEADSHOT, "HEADSHOT", 50),
         (NOSCOPE, "NOSCOPE", 150),
@@ -139,6 +155,12 @@ pub enum GameEvent {
     Hit { shooter: u8, victim: u8, damage: u16, headshot: bool },
     Shot { shooter: u8, weapon: WeaponKind, from: Vec3, to: Vec3, impacts: Vec<(Vec3, Vec3)> },
     Info { text: String },
+    /// An explosion (rocket, grenade, shock ball, shock combo).
+    Explosion { pos: Vec3, radius: f32, combo: bool },
+    /// A player translocated.
+    Teleport { player: u8, from: Vec3, to: Vec3 },
+    /// A projectile weapon fired (for sounds and muzzle flashes).
+    Launch { shooter: u8, weapon: WeaponKind, alt: bool },
     /// Killed by the world (lava, falling...).
     Died { victim: u8, cause: String },
     RoundStart { round: u16 },

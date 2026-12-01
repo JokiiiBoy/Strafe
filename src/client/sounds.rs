@@ -70,6 +70,14 @@ pub struct Sounds {
     pub reload: Sound,
     pub scope: Sound,
     pub hurt: Sound,
+    pub rocket: Sound,
+    pub explosion: Sound,
+    pub grenade: Sound,
+    pub shock: Sound,
+    pub shock_ball: Sound,
+    pub lightning: Sound,
+    pub transloc: Sound,
+    pub teleport: Sound,
 }
 
 impl Sounds {
@@ -104,6 +112,36 @@ impl Sounds {
             }),
             scope: synth(0.05, 101, |t, n| n * (-t * 150.0).exp() * 0.5 + sine(t, 1800.0) * (-t * 90.0).exp()),
             hurt: synth(0.18, 103, |t, n| (sine(t, 160.0) + n * 0.3) * (-t * 18.0).exp()),
+            rocket: {
+                let mut lp = Lp(0.0);
+                synth(0.6, 107, move |t, n| {
+                    let whoosh = lp.run(n, 0.08 + t * 0.2) * (t / 0.05).min(1.0) * (-t * 4.0).exp() * 1.5;
+                    whoosh + sine(t, 70.0) * (-t * 20.0).exp() * 0.7
+                })
+            },
+            explosion: {
+                let mut lp = Lp(0.0);
+                let mut lp2 = Lp(0.0);
+                synth(1.4, 109, move |t, n| {
+                    let rumble = lp.run(n, 0.04) * (-t * 3.0).exp() * 3.0;
+                    let crack = lp2.run(n, 0.4) * (-t * 14.0).exp();
+                    rumble + crack + sine(t, 42.0 * (1.0 - t * 0.3)) * (-t * 4.0).exp() * 0.9
+                })
+            },
+            grenade: synth(0.2, 113, |t, n| sine(t, 110.0) * (-t * 22.0).exp() + n * (-t * 90.0).exp() * 0.6),
+            shock: synth(0.35, 127, |t, n| {
+                let f = 1400.0 * (-t * 8.0).exp() + 180.0;
+                (sine(t, f) * 0.8 + n * 0.25) * (-t * 9.0).exp()
+            }),
+            shock_ball: synth(0.45, 131, |t, _| sine(t, 260.0 + (t * 40.0).sin() * 60.0) * (1.0 - t / 0.45)),
+            lightning: synth(0.07, 137, |t, n| {
+                let saw = ((t * 110.0).fract() * 2.0 - 1.0) * 0.7;
+                (saw + n * 0.5) * (1.0 - t / 0.07)
+            }),
+            transloc: synth(0.16, 139, |t, _| sine(t, 1200.0 + t * 3000.0) * (-t * 14.0).exp()),
+            teleport: synth(0.45, 149, |t, n| {
+                (sine(t, 400.0 + t * 2400.0) * 0.7 + sine(t, 800.0 + t * 3600.0) * 0.4 + n * 0.1) * (1.0 - t / 0.45)
+            }),
         }
     }
 }

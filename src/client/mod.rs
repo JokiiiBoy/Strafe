@@ -17,7 +17,8 @@ use crate::shared::movement::{MoveConfig, CROUCH_EYE, STAND_EYE};
 use crate::shared::player::{buttons, freeze_cmd, hitboxes, ray_player, simulate, PlayerState, SimEvents, UserCmd};
 use crate::shared::protocol::{tricks, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
 use crate::shared::rules::{GameMode, RoundPhase, Team};
-use crate::shared::weapons::{current_spread, recoil_offset, WeaponKind};
+use crate::shared::protocol::NetProjectile;
+use crate::shared::weapons::{current_spread, recoil_offset, AltMode, FireMode, WeaponKind};
 use crate::shared::{DEFAULT_PORT, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, UNITS_PER_METER};
 use hud::{color_for, HudState, HudView, KillFeedEntry};
 use menu::{Menu, MenuAction};
@@ -130,6 +131,9 @@ pub struct ClientGame {
     server_time: f64,
     latest_tick: u32,
     snapshots: VecDeque<(u32, Vec<NetPlayer>)>,
+    /// Projectiles from the newest snapshot and when it arrived.
+    projectiles: Vec<NetProjectile>,
+    projectiles_at: f64,
     roster: Vec<NetPlayer>,
     remotes: Vec<Remote>,
     remote_steps: HashMap<u8, f32>,
@@ -195,6 +199,8 @@ impl ClientGame {
             server_time: 0.0,
             latest_tick: 0,
             snapshots: VecDeque::new(),
+            projectiles: Vec::new(),
+            projectiles_at: 0.0,
             roster: Vec::new(),
             remotes: Vec::new(),
             remote_steps: HashMap::new(),
@@ -264,6 +270,7 @@ impl ClientGame {
     fn reset_session(&mut self, ctx: &mut Context) {
         self.pending.clear();
         self.snapshots.clear();
+        self.projectiles.clear();
         self.roster.clear();
         self.remotes.clear();
         self.pred = PlayerState::default();
@@ -410,6 +417,8 @@ impl ClientGame {
             self.team_scores = s.team_scores;
             self.frag_limit = s.frag_limit;
             self.snapshots.push_back((s.tick, s.players.clone()));
+            self.projectiles = s.projectiles;
+            self.projectiles_at = self.clock;
             while self.snapshots.front().is_some_and(|(t, _)| *t + 128 < s.tick) {
                 self.snapshots.pop_front();
             }
@@ -520,7 +529,9 @@ impl ClientGame {
                     if let Some(r) = remote {
                         v.on_remote_shot(ctx, shooter, &r.pose(true));
                     }
-                    if weapon != WeaponKind::Knife {
+                    if matches!(weapon, WeaponKind::Shock | WeaponKind::Lightning) {
+                        v.beam(ctx, muzzle, to, weapon);
+                    } else if weapon != WeaponKind::Knife {
                         v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
                         v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z));
                     }
@@ -560,6 +571,44 @@ impl ClientGame {
                     age: 0.0,
                 });
             }
+            GameEvent::Explosion { pos, radius, combo } => {
+                ctx.audio.play_at(&self.sounds.explosion, pos, if combo { 1.6 } else { 1.2 });
+                if combo {
+                    ctx.audio.play_at(&self.sounds.teleport, pos, 0.8);
+                }
+                if let Some(v) = self.visuals.as_mut() {
+                    v.explosion(ctx, pos, radius, combo);
+                }
+                // Screen shake for nearby blasts.
+                let d = pos.distance(ctx.camera.position);
+                if d < radius * 2.5 {
+                    self.punch += (1.0 - d / (radius * 2.5)) * 0.06;
+                }
+            }
+            GameEvent::Teleport { player, from, to } => {
+                ctx.audio.play_at(&self.sounds.teleport, from, 0.7);
+                ctx.audio.play_at(&self.sounds.teleport, to, 0.9);
+                if let Some(v) = self.visuals.as_mut() {
+                    v.teleport_flash(ctx, from);
+                    v.teleport_flash(ctx, to);
+                }
+                let _ = player;
+            }
+            GameEvent::Launch { shooter, weapon, alt } => {
+                if shooter == self.my_id {
+                    return; // already played locally
+                }
+                let remote = self.remote(shooter);
+                let at = remote.map_or(ctx.camera.position, |r| r.pos + Vec3::Y * 1.4);
+                ctx.audio.play_at(self.fire_sound(weapon, alt), at, 1.0);
+                if let (Some(r), Some(v)) = (remote, self.visuals.as_mut()) {
+                    let muzzle = v.remote_muzzle(shooter, &r.pose(true));
+                    v.on_remote_shot(ctx, shooter, &r.pose(true));
+                    if weapon != WeaponKind::Translocator {
+                        v.muzzle_flash(ctx, muzzle, crate::shared::weapons::view_dir(r.yaw, r.pitch));
+                    }
+                }
+            }
             GameEvent::RoundStart { round } => {
                 self.hud.banner = Some((format!("ROUND {round}"), 2.5));
             }
@@ -590,6 +639,19 @@ impl ClientGame {
             WeaponKind::Pistol => &self.sounds.pistol,
             WeaponKind::Sniper => &self.sounds.sniper,
             WeaponKind::Knife => &self.sounds.knife,
+            WeaponKind::Rocket => &self.sounds.rocket,
+            WeaponKind::Grenade => &self.sounds.grenade,
+            WeaponKind::Shock => &self.sounds.shock,
+            WeaponKind::Lightning => &self.sounds.lightning,
+            WeaponKind::Translocator => &self.sounds.transloc,
+        }
+    }
+
+    fn fire_sound(&self, w: WeaponKind, alt: bool) -> &Sound {
+        if alt && w == WeaponKind::Shock {
+            &self.sounds.shock_ball
+        } else {
+            self.weapon_sound(w)
         }
     }
 
@@ -640,18 +702,27 @@ impl ClientGame {
         self.attack_latch |= input.mouse_pressed(MouseButton::Left);
         self.alt_latch |= input.mouse_pressed(MouseButton::Right);
         self.reload_latch |= input.key_pressed(KeyCode::KeyR);
-        for (key, slot) in [(KeyCode::Digit1, 1), (KeyCode::Digit2, 2), (KeyCode::Digit3, 3), (KeyCode::Digit4, 4)] {
+        let keys = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        for (slot, key) in (1..).zip(keys) {
             if input.key_pressed(key) {
                 self.select_latch = slot;
             }
         }
+        if input.key_pressed(KeyCode::KeyT) {
+            self.select_latch = WeaponKind::Translocator.slot();
+        }
         if input.key_pressed(KeyCode::KeyQ) {
-            self.select_latch = match self.last_weapon {
-                WeaponKind::Rifle => 1,
-                WeaponKind::Pistol => 2,
-                WeaponKind::Knife => 3,
-                WeaponKind::Sniper => 4,
-            };
+            self.select_latch = self.last_weapon.slot();
         }
     }
 
@@ -743,7 +814,7 @@ impl ClientGame {
     fn on_local_events(&mut self, ctx: &mut Context, map: &Map, ev: SimEvents, cmd: &UserCmd) {
         if let Some(shot) = ev.weapon.shot {
             let def = shot.weapon.def();
-            ctx.audio.play(self.weapon_sound(shot.weapon), if shot.weapon == WeaponKind::Knife { 0.6 } else { 0.55 });
+            ctx.audio.play(self.fire_sound(shot.weapon, shot.alt), if shot.weapon == WeaponKind::Knife { 0.6 } else { 0.55 });
             self.anim.kick = 1.0;
             self.punch += def.recoil * 0.6;
             self.inspect_t = None;
@@ -756,7 +827,30 @@ impl ClientGame {
             if let Some(v) = self.visuals.as_mut() {
                 v.local_shell(ctx, self.pred.mv.eye(), cam, shot.weapon);
             }
-            if shot.weapon != WeaponKind::Knife {
+            let projectile = shot.alt || !matches!(def.fire, FireMode::Hitscan);
+            let rot = view_rotation(self.yaw, self.pitch);
+            if projectile && !matches!(def.alt, AltMode::Recall if shot.alt) {
+                // Rockets, grenades, shock balls and discs appear from the server; flash now.
+                if let Some(v) = self.visuals.as_mut() {
+                    let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
+                    if shot.weapon != WeaponKind::Translocator {
+                        v.muzzle_flash(ctx, muzzle, shot.dir);
+                    }
+                }
+            } else if matches!(shot.weapon, WeaponKind::Shock | WeaponKind::Lightning) && !shot.alt {
+                let path = trace_bullet(&map.world, shot.origin, shot.dir, def);
+                let mut end_dist = path.stop;
+                let team = self.my_team();
+                for r in self.remotes.iter().filter(|r| r.alive && (team == Team::None || r.team != team)) {
+                    if let Some((d, _)) = ray_player(shot.origin, shot.dir, r.pos, r.ducked) {
+                        end_dist = end_dist.min(d);
+                    }
+                }
+                if let Some(v) = self.visuals.as_mut() {
+                    let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
+                    v.beam(ctx, muzzle, shot.origin + shot.dir * end_dist, shot.weapon);
+                }
+            } else if shot.weapon != WeaponKind::Knife {
                 let path = trace_bullet(&map.world, shot.origin, shot.dir, def);
                 let mut end_dist = path.stop;
                 let team = self.my_team();
@@ -767,7 +861,6 @@ impl ClientGame {
                         }
                     }
                 }
-                let rot = view_rotation(self.yaw, self.pitch);
                 if let Some(v) = self.visuals.as_mut() {
                     let muzzle = self.pred.mv.eye() + rot * v.muzzle_offset(shot.weapon);
                     v.tracer(ctx, muzzle, shot.origin + shot.dir * end_dist, Vec3::new(1.0, 0.9, 0.6));
@@ -914,6 +1007,19 @@ impl ClientGame {
         ctx.camera.near = 0.03;
         ctx.audio.set_listener(eye, ctx.camera.right());
         ctx.audio.master_volume = self.settings.volume;
+
+        // Projectiles: newest snapshot, extrapolated to now (matches event timing).
+        let ahead = ((self.clock - self.projectiles_at) as f32).clamp(0.0, 0.1);
+        let projectiles: Vec<_> = self
+            .projectiles
+            .iter()
+            .map(|p| (p.id, p.kind, p.pos + p.vel * ahead, p.vel, self.color_of(p.owner)))
+            .collect();
+        let time = ctx.time.elapsed();
+        if let Some(v) = self.visuals.as_mut() {
+            let cam = ctx.camera.position;
+            v.update_projectiles(ctx, &projectiles, time, cam);
+        }
 
         let remotes = self.remotes.clone();
         let present: Vec<u8> = remotes.iter().map(|r| r.id).collect();
@@ -1161,7 +1267,7 @@ impl ClientGame {
         if g.button(ix, y, iw, 38.0 * s, "QUIT TO DESKTOP") {
             quit = true;
         }
-        g.label(ix, y0 + ph - 26.0 * s, 10.0, [0.6, 0.6, 0.65, 1.0], "M switch team  -  TAB scores  -  F11 fullscreen");
+        g.label(ix, y0 + ph - 26.0 * s, 10.0, [0.6, 0.6, 0.65, 1.0], "1-9 weapons  T translocator  F inspect  M team  TAB scores");
         drop(g);
         if leave {
             self.disconnect(ctx, None);

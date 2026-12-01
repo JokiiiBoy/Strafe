@@ -67,7 +67,7 @@ fn awp_wallbang_kills_through_thin_panel() {
     server.players[1].state.mv.pos = Vec3::new(-8.0, 0.0, -4.0);
     let eye = server.players[0].state.mv.eye();
     let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
-    let shot = Shot { weapon: WeaponKind::Sniper, origin: eye, dir: (target - eye).normalize(), scoped: true };
+    let shot = Shot { weapon: WeaponKind::Sniper, origin: eye, dir: (target - eye).normalize(), scoped: true, alt: false };
     server.fire(0, shot, server.tick as f32);
     assert!(!server.players[1].state.alive, "victim survived with {} hp", server.players[1].state.health);
     let wallbang = server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::WALLBANG != 0));
@@ -95,7 +95,7 @@ fn no_friendly_fire_in_team_modes() {
     server.players[1].state.mv.pos = Vec3::new(24.0, 0.0, 20.0);
     let eye = server.players[0].state.mv.eye();
     let dir = (server.players[1].state.mv.pos + Vec3::Y - eye).normalize();
-    server.fire(0, Shot { weapon: WeaponKind::Sniper, origin: eye, dir, scoped: true }, server.tick as f32);
+    server.fire(0, Shot { weapon: WeaponKind::Sniper, origin: eye, dir, scoped: true, alt: false }, server.tick as f32);
     assert_eq!(server.players[1].state.health, 100);
 }
 
@@ -116,6 +116,108 @@ fn lava_burns_players_to_death() {
     }
     assert!(!server.players[0].state.alive);
     assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Died { .. })));
+}
+
+/// Two frozen players on open floor (no bots thinking), for weapon tests.
+fn duel() -> Server {
+    let mut server = quiet_server(ServerConfig::default());
+    server.set_bot_count(2);
+    for p in server.players.iter_mut() {
+        p.protected = 0.0;
+        p.bot = None;
+    }
+    server.players[0].state.mv.pos = Vec3::new(-20.0, 0.0, 30.0);
+    server.players[1].state.mv.pos = Vec3::new(-14.0, 0.0, 30.0);
+    server
+}
+
+fn shot_at(server: &Server, from: usize, target: Vec3, weapon: WeaponKind, alt: bool) -> Shot {
+    let eye = server.players[from].state.mv.eye();
+    Shot { weapon, origin: eye, dir: (target - eye).normalize(), scoped: false, alt }
+}
+
+#[test]
+fn rocket_direct_hit_kills() {
+    let mut server = duel();
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let shot = shot_at(&server, 0, target, WeaponKind::Rocket, false);
+    server.fire(0, shot, server.tick as f32);
+    for _ in 0..TICK_RATE {
+        server.step_projectiles();
+    }
+    assert!(!server.players[1].state.alive, "hp {}", server.players[1].state.health);
+    assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Explosion { .. })));
+    assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::DIRECT != 0)));
+}
+
+#[test]
+fn rocket_jump_launches_the_shooter() {
+    let mut server = duel();
+    let feet = server.players[0].state.mv.pos;
+    let shot = shot_at(&server, 0, feet + Vec3::new(0.0, 0.0, -0.3), WeaponKind::Rocket, false);
+    server.fire(0, shot, server.tick as f32);
+    for _ in 0..10 {
+        server.step_projectiles();
+    }
+    let p = &server.players[0];
+    assert!(p.state.alive, "rocket jump killed the shooter");
+    assert!(p.state.mv.vel.y > 5.0, "upward velocity {}", p.state.mv.vel.y);
+    assert!(p.state.health < 100 && p.state.health > 50, "self damage {}", p.state.health);
+}
+
+#[test]
+fn translocator_teleports_and_telefrags() {
+    let mut server = duel();
+    // Throw the disc at the other player's feet...
+    let victim = server.players[1].state.mv.pos;
+    let shot = shot_at(&server, 0, victim, WeaponKind::Translocator, false);
+    server.fire(0, shot, server.tick as f32);
+    for _ in 0..TICK_RATE * 2 {
+        server.step_projectiles();
+    }
+    let disc = server.projectiles.iter().find(|p| p.kind == ProjectileKind::TransDisc).expect("disc").pos;
+    // ...move the victim onto the disc, then teleport.
+    server.players[1].state.mv.pos = Vec3::new(disc.x, 0.0, disc.z);
+    server.fire(0, shot, server.tick as f32);
+    let me = server.players[0].state.mv.pos;
+    assert!(Vec3::new(me.x, 0.0, me.z).distance(Vec3::new(disc.x, 0.0, disc.z)) < 0.2, "didn't teleport: {me}");
+    assert!(!server.players[1].state.alive, "no telefrag");
+    assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::TELEFRAG != 0)));
+    assert!(server.projectiles.is_empty());
+}
+
+#[test]
+fn shock_combo_detonates_the_ball() {
+    let mut server = duel();
+    server.players[1].state.health = 100;
+    // Fire a slow ball toward the victim, then beam it near them.
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let ball = shot_at(&server, 0, target, WeaponKind::Shock, true);
+    server.fire(0, ball, server.tick as f32);
+    for _ in 0..(TICK_RATE as f32 * 0.32) as usize {
+        server.step_projectiles();
+    }
+    let ball_pos = server.projectiles[0].pos;
+    let beam = shot_at(&server, 0, ball_pos, WeaponKind::Shock, false);
+    server.fire(0, beam, server.tick as f32);
+    assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Explosion { combo: true, .. })));
+    assert!(!server.players[1].state.alive, "combo should kill, hp {}", server.players[1].state.health);
+    assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::COMBO != 0)));
+}
+
+#[test]
+fn grenades_bounce_then_explode() {
+    let mut server = duel();
+    let shot = shot_at(&server, 0, server.players[0].state.mv.pos + Vec3::new(0.0, 0.5, -8.0), WeaponKind::Grenade, false);
+    server.fire(0, shot, server.tick as f32);
+    for _ in 0..TICK_RATE {
+        server.step_projectiles();
+    }
+    assert_eq!(server.projectiles.len(), 1, "grenade should still be bouncing");
+    for _ in 0..TICK_RATE * 2 {
+        server.step_projectiles();
+    }
+    assert!(server.projectiles.is_empty(), "fuse should have run out");
 }
 
 #[test]

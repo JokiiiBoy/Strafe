@@ -4,7 +4,7 @@
 use super::models::{self, body, bone_rotation, two_bone_ik, Outfit, WeaponModel};
 use crate::shared::map::Map;
 use crate::shared::player::hitboxes;
-use crate::shared::weapons::WeaponKind;
+use crate::shared::weapons::{ProjectileKind, WeaponKind};
 use rust_engine::collision::CollisionWorld;
 use rust_engine::prelude::*;
 use std::collections::HashMap;
@@ -312,6 +312,11 @@ fn vm_base(w: WeaponKind) -> Vec3 {
         WeaponKind::Sniper => Vec3::new(0.16, -0.21, -0.42),
         WeaponKind::Pistol => Vec3::new(0.12, -0.17, -0.42),
         WeaponKind::Knife => Vec3::new(0.16, -0.2, -0.36),
+        WeaponKind::Rocket => Vec3::new(0.17, -0.24, -0.4),
+        WeaponKind::Grenade => Vec3::new(0.17, -0.24, -0.5),
+        WeaponKind::Shock => Vec3::new(0.16, -0.21, -0.42),
+        WeaponKind::Lightning => Vec3::new(0.15, -0.19, -0.4),
+        WeaponKind::Translocator => Vec3::new(0.15, -0.18, -0.36),
     }
 }
 
@@ -341,6 +346,8 @@ enum EffectKind {
     /// Grows from `from` to `to` scale over its lifetime.
     Puff { age: f32, life: f32, from: f32, to: f32, vel: Vec3 },
     Shell { vel: Vec3, spin: Vec3 },
+    /// A beam that thins out over its lifetime.
+    Beam { age: f32, life: f32, width: f32 },
 }
 
 pub struct Visuals {
@@ -355,6 +362,7 @@ pub struct Visuals {
     effects: Vec<Effect>,
     impacts: std::collections::VecDeque<Entity>,
     rng: u32,
+    projectiles: HashMap<u16, (Entity, ProjectileKind)>,
 }
 
 impl Visuals {
@@ -406,6 +414,7 @@ impl Visuals {
             effects: Vec::new(),
             impacts: Default::default(),
             rng: 0x2545_F491,
+            projectiles: HashMap::new(),
         }
     }
 
@@ -584,7 +593,7 @@ impl Visuals {
         if let Some(m) = self.players.get_mut(&id) {
             m.kick = 1.0;
         }
-        if pose.weapon != WeaponKind::Knife {
+        if matches!(pose.weapon, WeaponKind::Rifle | WeaponKind::Pistol | WeaponKind::Sniper) {
             if let Some((pos, rot)) = self.remote_gun(id, pose) {
                 let w = &self.weapons[&pose.weapon].model;
                 let at = pos + rot * w.eject;
@@ -706,6 +715,9 @@ impl Visuals {
         for e in self.impacts.drain(..) {
             let _ = ctx.world.despawn(e);
         }
+        for (_, (e, _)) in self.projectiles.drain() {
+            let _ = ctx.world.despawn(e);
+        }
         for e in [self.vm.gun, self.vm.mag, self.vm.upper[0], self.vm.upper[1], self.vm.fore[0], self.vm.fore[1]] {
             if let Ok(r) = ctx.world.query_one_mut::<&mut MeshRenderer>(e) {
                 r.visible = false;
@@ -795,7 +807,7 @@ impl Visuals {
 
     /// Shell ejected by the local player's gun.
     pub fn local_shell(&mut self, ctx: &mut Context, eye: Vec3, cam: Quat, weapon: WeaponKind) {
-        if weapon == WeaponKind::Knife {
+        if !matches!(weapon, WeaponKind::Rifle | WeaponKind::Pistol | WeaponKind::Sniper) {
             return;
         }
         let (gpos, grot) = Self::vm_gun(weapon, &VmAnim::default());
@@ -818,6 +830,161 @@ impl Visuals {
         let spin = Vec3::new(self.rand() * 20.0, self.rand() * 30.0, 10.0);
         let r = MeshRenderer::new(self.shell_mesh, Material::color(1.0, 1.0, 1.0).with_metallic(0.8).with_roughness(0.3)).without_shadows();
         self.spawn_effect(ctx, (Transform::from_translation(at), r), 1.6, EffectKind::Shell { vel, spin });
+    }
+
+    /// Show projectiles (id, kind, position, velocity, owner color); remove vanished ones.
+    pub fn update_projectiles(&mut self, ctx: &mut Context, list: &[(u16, ProjectileKind, Vec3, Vec3, [f32; 3])], time: f32, cam: Vec3) {
+        let present: Vec<u16> = list.iter().map(|p| p.0).collect();
+        let gone: Vec<u16> = self.projectiles.keys().copied().filter(|id| !present.contains(id)).collect();
+        for id in gone {
+            if let Some((e, _)) = self.projectiles.remove(&id) {
+                let _ = ctx.world.despawn(e);
+            }
+        }
+        for &(id, kind, pos, vel, color) in list {
+            let (mesh, material, light) = match kind {
+                ProjectileKind::Rocket => (
+                    self.meshes.cube,
+                    Material::color(0.35, 0.38, 0.25).with_roughness(0.5),
+                    Some(PointLight { color: Vec3::new(1.0, 0.6, 0.25), intensity: 6.0, range: 5.0 }),
+                ),
+                ProjectileKind::Grenade => (self.meshes.sphere, Material::color(0.25, 0.3, 0.2).with_roughness(0.4), None),
+                ProjectileKind::ShockBall => (
+                    self.meshes.sphere,
+                    Material::color(0.8, 0.5, 1.0).unlit(),
+                    Some(PointLight { color: Vec3::new(0.7, 0.4, 1.0), intensity: 10.0, range: 7.0 }),
+                ),
+                ProjectileKind::TransDisc => (
+                    self.meshes.cube,
+                    Material::color(color[0], color[1], color[2]).with_emissive(0.6),
+                    Some(PointLight { color: Vec3::from(color), intensity: 3.0, range: 3.0 }),
+                ),
+            };
+            let entity = self.projectiles.entry(id).or_insert_with(|| {
+                let e = ctx.world.spawn((Transform::from_translation(pos), MeshRenderer::new(mesh, material).without_shadows()));
+                if let Some(l) = light {
+                    let _ = ctx.world.insert_one(e, l);
+                }
+                (e, kind)
+            }).0;
+            let dir = vel.normalize_or(Vec3::NEG_Z);
+            let t = match kind {
+                ProjectileKind::Rocket => Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, dir))
+                    .with_scale(Vec3::new(0.09, 0.09, 0.34)),
+                ProjectileKind::Grenade => Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_x(time * 9.0))
+                    .with_uniform_scale(0.22),
+                ProjectileKind::ShockBall => Transform::from_translation(pos).with_uniform_scale(0.42 + (time * 30.0).sin() * 0.04),
+                ProjectileKind::TransDisc => Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_y(time * 6.0))
+                    .with_scale(Vec3::new(0.3, 0.05, 0.3)),
+            };
+            if let Ok(tr) = ctx.world.query_one_mut::<&mut Transform>(entity) {
+                *tr = t;
+            }
+            if kind == ProjectileKind::TransDisc {
+                if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(entity) {
+                    l.intensity = if (time * 4.0).fract() < 0.5 { 4.0 } else { 0.5 };
+                }
+            }
+            // Rocket smoke trail.
+            if kind == ProjectileKind::Rocket && self.effects.len() < 400 && pos.distance(cam) > 2.0 {
+                let smoke = Material::color(0.55, 0.52, 0.5).with_roughness(1.0);
+                let life = 0.6;
+                self.spawn_effect(
+                    ctx,
+                    (Transform::from_translation(pos - dir * 0.2).with_uniform_scale(0.06), MeshRenderer::new(self.meshes.sphere, smoke).without_shadows()),
+                    life,
+                    EffectKind::Puff { age: 0.0, life, from: 0.08, to: 0.3, vel: Vec3::Y * 0.3 },
+                );
+            }
+        }
+    }
+
+    /// Fireball, smoke and a light flash. The shock combo is a purple blast.
+    pub fn explosion(&mut self, ctx: &mut Context, pos: Vec3, radius: f32, combo: bool) {
+        let (core, light) = if combo {
+            (Vec4::new(0.8, 0.5, 1.0, 1.0), Vec3::new(0.7, 0.4, 1.0))
+        } else {
+            (Vec4::new(1.0, 0.62, 0.2, 1.0), Vec3::new(1.0, 0.55, 0.2))
+        };
+        let fire = Material { base_color: core, ..Default::default() }.unlit();
+        self.spawn_effect(
+            ctx,
+            (
+                Transform::from_translation(pos).with_uniform_scale(0.3),
+                MeshRenderer::new(self.meshes.sphere, fire).without_shadows(),
+                PointLight { color: light, intensity: 40.0, range: radius * 4.0 },
+            ),
+            0.35,
+            EffectKind::Puff { age: 0.0, life: 0.35, from: 0.4, to: radius * 0.7, vel: Vec3::ZERO },
+        );
+        for _ in 0..6 {
+            let jitter = Vec3::new(self.rand() - 0.5, self.rand() * 0.8, self.rand() - 0.5);
+            let smoke = Material::color(0.3, 0.28, 0.26).with_roughness(1.0);
+            let life = 0.7 + self.rand() * 0.5;
+            self.spawn_effect(
+                ctx,
+                (Transform::from_translation(pos).with_uniform_scale(0.2), MeshRenderer::new(self.meshes.sphere, smoke).without_shadows()),
+                life,
+                EffectKind::Puff { age: 0.0, life, from: 0.3, to: radius * 0.4, vel: jitter * 2.5 },
+            );
+        }
+    }
+
+    /// Weapon beams: thick fading shock beam, or jagged lightning.
+    pub fn beam(&mut self, ctx: &mut Context, from: Vec3, to: Vec3, weapon: WeaponKind) {
+        let d = to - from;
+        let len = d.length();
+        if len < 0.2 {
+            return;
+        }
+        if weapon == WeaponKind::Lightning {
+            let mat = Material { base_color: Vec4::new(0.7, 0.9, 1.0, 1.0), ..Default::default() }.unlit();
+            let segments = ((len / 1.5) as usize).clamp(3, 16);
+            let side = d.cross(Vec3::Y).normalize_or(Vec3::X);
+            let up = side.cross(d / len);
+            let mut prev = from;
+            for k in 1..=segments {
+                let f = k as f32 / segments as f32;
+                let jitter = if k == segments { Vec3::ZERO } else { (side * (self.rand() - 0.5) + up * (self.rand() - 0.5)) * 0.35 };
+                let next = from + d * f + jitter;
+                let seg = next - prev;
+                let sl = seg.length().max(0.01);
+                let t = Transform::from_translation(prev + seg * 0.5)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, seg / sl))
+                    .with_scale(Vec3::new(0.06, 0.06, sl));
+                self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, mat).without_shadows()), 0.05, EffectKind::Static);
+                prev = next;
+            }
+            return;
+        }
+        let mat = Material { base_color: Vec4::new(0.75, 0.45, 1.0, 1.0), ..Default::default() }.unlit();
+        let t = Transform::from_translation(from + d * 0.5)
+            .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, d / len))
+            .with_scale(Vec3::new(0.07, 0.07, len));
+        self.spawn_effect(
+            ctx,
+            (t, MeshRenderer::new(self.meshes.cube, mat).without_shadows(), PointLight { color: Vec3::new(0.6, 0.35, 1.0), intensity: 6.0, range: 4.0 }),
+            0.3,
+            EffectKind::Beam { age: 0.0, life: 0.3, width: 0.07 },
+        );
+    }
+
+    /// Shimmer where a player translocated out and in.
+    pub fn teleport_flash(&mut self, ctx: &mut Context, at: Vec3) {
+        let mat = Material { base_color: Vec4::new(0.6, 0.9, 1.0, 1.0), ..Default::default() }.unlit();
+        self.spawn_effect(
+            ctx,
+            (
+                Transform::from_translation(at + Vec3::Y * 0.9).with_uniform_scale(1.0),
+                MeshRenderer::new(self.meshes.sphere, mat).without_shadows(),
+                PointLight { color: Vec3::new(0.5, 0.85, 1.0), intensity: 20.0, range: 6.0 },
+            ),
+            0.3,
+            EffectKind::Puff { age: 0.0, life: 0.3, from: 1.2, to: 0.05, vel: Vec3::ZERO },
+        );
     }
 
     pub fn tracer(&mut self, ctx: &mut Context, from: Vec3, to: Vec3, color: Vec3) {
@@ -941,6 +1108,20 @@ impl Visuals {
                         t.scale = Vec3::splat(scale);
                     }
                     *vel *= (-dt * 3.0).exp();
+                    if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(entity) {
+                        l.intensity *= (-dt * 10.0).exp();
+                    }
+                }
+                EffectKind::Beam { age, life, width } => {
+                    *age += dt;
+                    let w = *width * (1.0 - *age / *life).max(0.05);
+                    if let Ok(t) = ctx.world.query_one_mut::<&mut Transform>(entity) {
+                        t.scale.x = w;
+                        t.scale.y = w;
+                    }
+                    if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(entity) {
+                        l.intensity *= (-dt * 12.0).exp();
+                    }
                 }
                 EffectKind::Shell { vel, spin } => {
                     vel.y -= 9.0 * dt;
