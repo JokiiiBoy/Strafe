@@ -4,6 +4,7 @@ mod hud;
 mod menu;
 mod models;
 mod settings;
+mod palette;
 mod sounds;
 mod textures;
 mod visuals;
@@ -475,7 +476,7 @@ impl ClientGame {
                     self.hud.popup = Some((title, format!("{vn}   +{score}"), 2.5));
                 }
                 if victim == self.my_id {
-                    self.hud.killed_by = Some((kn.clone(), weapon));
+                    self.hud.killed_by = Some(format!("Killed by {kn} ({})", weapon.def().name));
                 }
                 let killer_pos = if killer == self.my_id { Some(self.pred.mv.pos) } else { self.remote(killer).map(|r| r.pos) };
                 if let (Some(from), Some(v), Some(vis)) = (killer_pos, self.remote(victim), self.visuals.as_mut()) {
@@ -540,6 +541,25 @@ impl ClientGame {
                 info: Some(text),
                 age: 0.0,
             }),
+            GameEvent::Died { victim, cause } => {
+                let name = self.name_of(victim);
+                if victim == self.my_id {
+                    self.hud.killed_by = Some(format!("You burned in the {cause}"));
+                }
+                let color = self.color_of(victim);
+                self.hud.feed.push(KillFeedEntry {
+                    killer: String::new(),
+                    killer_id: 0,
+                    victim: name,
+                    victim_id: victim,
+                    killer_color: color,
+                    victim_color: color,
+                    weapon: WeaponKind::Knife,
+                    tricks: 0,
+                    info: Some(format!("burned in the {cause}")),
+                    age: 0.0,
+                });
+            }
             GameEvent::RoundStart { round } => {
                 self.hud.banner = Some((format!("ROUND {round}"), 2.5));
             }
@@ -1158,6 +1178,7 @@ impl Game for ClientGame {
         self.visuals = Some(Visuals::new(ctx));
         ctx.audio.master_volume = self.settings.volume;
         ctx.physics.enabled = false;
+        ctx.renderer.set_palette(&palette::palette());
         ctx.set_title("STRAFE");
         // The default map is the menu backdrop.
         let _ = self.load_map(ctx, DEFAULT_MAP);
@@ -1165,7 +1186,7 @@ impl Game for ClientGame {
             Some(Startup::Host(cfg)) => self.host(ctx, cfg),
             Some(Startup::Connect { addr, password }) => self.connect(ctx, addr, password),
             Some(Startup::Showcase) => {
-                let stage = "name Showcase\nsun -0.5 -1 -0.7\ntex dustfloor 2\ncolor 1 1 1\nbox -30 -1 -30 30 0 30\n";
+                let stage = "name Showcase\nsun -0.5 -1 -0.7\nambient 0.45\nsunlight 2.2\nsky q_sky\nfog 0.06 0.04 0.04 0.01\ntex q_floor 2\ncolor 1 1 1\nbox -30 -1 -30 30 0 30\ntorch -3 1.5 -5 1\ntorch 3 1.5 -5 6\n";
                 let _ = self.load_map(ctx, stage);
                 self.phase = Phase::Showcase { t: 0.0, orbit: -1.2, dist: 9.0, focus: None };
             }
@@ -1176,6 +1197,10 @@ impl Game for ClientGame {
     fn update(&mut self, ctx: &mut Context) {
         let dt = ctx.time.delta();
         ctx.renderer.post = self.settings.post();
+        let t = ctx.time.elapsed();
+        if let Some(v) = self.visuals.as_mut() {
+            v.update_lights(ctx, t);
+        }
         self.clock += dt as f64;
         self.server_time += dt as f64;
         self.socket.flush();

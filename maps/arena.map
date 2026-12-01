@@ -1,35 +1,51 @@
-# STRAFE default map. See src/shared/map.rs for the format.
+# STRAFE default map, dark-ages edition. See src/shared/map.rs for the format.
 name Velocity
 sun -0.45 -1 -0.35
 
-# ---- floor and outer walls ----
-tex dustfloor 2
+# ---- environment: dark, torch-lit, stormy sky ----
+ambient 0.26
+sunlight 0.7
+sky q_sky
+fog 0.06 0.04 0.04 0.006
+
+# ---- floor (with a lava pit in the north-east) ----
+tex q_floor 2
 color 1 1 1
-box -40 -1 -40   40 0 40
-tex sandstone 3
-color 1 1 1
+box -40 -1 -40   40 0 -24
+box -40 -1 -12   40 0 40
+box -40 -1 -24   24 0 -12
+box  36 -1 -24   40 0 -12
+tex q_rock 2
+box  24 -2 -24   36 -1 -12
+lava 24 -1 -24   36 -0.4 -12
+
+# ---- outer walls: big stone blocks with a bronze trim band ----
+tex q_stone 4
 box -41 0 -41  -40 14 41
 box  40 0 -41   41 14 41
 box -40 0 -41   40 14 -40
 box -40 0  40   40 14 41
+tex q_trim 1
+box -40 3.5 -40  -39.8 4 40
+box  39.8 3.5 -40  40 4 40
+box -40 3.5 -40   40 4 -39.8
+box -40 3.5 39.8   40 4 40
 
-# ---- mid: raised platform with four ramps ----
-tex brick 2
-color 1 1 1
+# ---- mid: raised brick platform with four rusty ramps ----
+tex q_brick 2
 box -6 0 -6   6 2 6
-tex metal 1.5
-color 0.95 0.92 0.88
+tex q_metal 2
 ramp -11 0 -3  -6 2 3   +x
 ramp   6 0 -3  11 2 3   -x
 ramp  -3 0 6    3 2 11  -z
 ramp  -3 0 -11  3 2 -6  +z
 
-# ---- trickshot tower on mid, climbed via floating slabs ----
-tex concrete 2
-color 1 1 1
+# ---- rune tower, climbed via floating metal slabs ----
+tex q_rune 3
+glow 0.25
 box -1.5 2 -1.5   1.5 9 1.5
-tex darkmetal 1
-color 1 1 1
+glow 0
+tex q_tech 1
 box  2.8 2.7  2.8   4.2 3.1  4.2
 box  2.8 3.8 -0.7   4.2 4.2  0.7
 box  2.8 4.9 -4.2   4.2 5.3 -2.8
@@ -37,9 +53,8 @@ box -0.7 6.0 -4.2   0.7 6.4 -2.8
 box -4.2 7.1 -4.2  -2.8 7.5 -2.8
 box -4.2 8.2 -0.7  -2.8 8.6  0.7
 
-# ---- cover crates ----
-tex crate 1.2
-color 1 1 1
+# ---- cover boxes ----
+tex q_crate 1.2
 box  14 0 8       16.4 2.4 10.4
 box  16.4 0 8.6   17.6 1.2 9.8
 box -18 0 10     -15.6 2.4 12.4
@@ -51,67 +66,76 @@ box -22 0 2      -20.8 1.2 3.2
 box   4 0 18      6.4 2.4 20.4
 box  -6 0 -22    -3.6 1.2 -19.6
 
-# ---- north sniper lane: wall with doorways, raised catwalk ----
-tex plaster 2
-color 1 1 1
+# ---- north sniper lane: stone wall with doorways, raised catwalk ----
+tex q_brick 2
 box -40 0 -28.5  -12 4 -27.5
 box  -8 0 -28.5    8 4 -27.5
 box  12 0 -28.5   40 4 -27.5
-tex concrete 2
-color 0.9 0.9 0.9
+tex q_tech 2
 box -36 0 -40   30 3 -37.5
-tex metal 1.5
+tex q_metal 2
 ramp 30 0 -40   36 3 -37.5  -x
 
-# ---- east launch ramp: run west up it to fly into mid ----
-tex hazard 1
-color 1 1 1
+# ---- east launch ramp ----
+tex q_metal 1.5
 ramp 22 0 -2.5   28 2.5 2.5  -x
 
 # ---- west sniper nest ----
-tex brick 2
-color 0.95 0.95 0.95
+tex q_stone 2
 box  -38 0 -8   -30 4 8
-tex metal 1.5
+tex q_metal 2
 ramp -30 0 -2   -24 4 2   -x
-tex brick 2
+tex q_wood 2
 box  -31 4 -8   -30 5.2 -2
 box  -31 4  2   -30 5.2  8
 
-# ---- bhop blocks ----
-tex hazard 1
-color 1 1 1
+# ---- jump blocks ----
+tex q_tech 1
 box -32 0 15  -30 0.8 17
 box -27 0 15  -25 1.6 17
 box -22 0 15  -20 2.4 17
 box -17 0 15  -15 3.2 17
 
 # ---- surf: long ramp up to a start platform, then a 54 degree ridge ----
-tex concrete 2
-color 1 1 1
+tex q_stone 2
 ramp -34 0 36   -6 9 40  +x
 box   -6 0 27    2 9 40
-tex tech 2
-color 1 1 1
+tex q_metal 2
 ridge  2 0 26   34 7 36  x
 
 # ---- thin wooden panels: wallbang spots ----
-tex wood 2.6
-color 1 1 1
+tex q_wood 2
 box -12 0 -7   -11.8 2.6 -1
 box  11.8 0 1   12 2.6 7
 box  -4 0 13.8      4 2.4 14
 box  -4 0 -14       4 2.4 -13.8
 
-# ---- lights ----
-light   0 4    0   1.0 0.6 0.3  30 16
-light  30 3   30   0.6 0.4 1.0  30 18
-light -32 6    0   0.3 0.8 1.0  25 16
-light   0 5  -34   1.0 0.9 0.6  25 18
+# ---- torches on the walls (style 1 = flicker) ----
+torch -39.6 3 -20 1
+torch -39.6 3   0 6
+torch -39.6 3  20 1
+torch  39.6 3  20 6
+torch  39.6 3   0 1
+torch  39.6 3 -32 6
+torch -20 3 39.6 1
+torch  20 3 39.6 6
+torch -20 3 -39.6 1
+torch   0 3 -39.6 6
+torch  20 3 -39.6 1
+torch  -6.2 1.5 -4 3
+torch   6.2 1.5  4 3
+torch -29.8 5 -6 1
+torch   0 2.6 -28.8 6
+torch  -1.7 6 0 3
+
+# ---- lava glow and a pulsing rune light ----
+light 30 0.5 -18   1.0 0.45 0.12  25 14 5
+light  0 9.8 0     1.0 0.5 0.2  12 10 2
+light  0 4 34      0.5 0.4 0.9  10 14 0
 
 # ---- spawns (x y z yaw) ----
 spawn -34 0 -20   120
-spawn  34 0 -20  -120
+spawn  34 0 -32   -90
 spawn -20 0  25    39
 spawn  20 0  20   -45
 spawn   0 0 -32    90

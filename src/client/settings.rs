@@ -45,7 +45,8 @@ impl Settings {
     /// Post-processing for the current settings.
     pub fn post(&self) -> rust_engine::renderer::PostSettings {
         if self.retro {
-            rust_engine::renderer::PostSettings { pixel_size: self.pixel_size, color_levels: 28, dither: 0.8, vignette: 0.3, scanlines: 0.0 }
+            // 256-color palette, no dithering, chunky pixels: mid-90s software rendering.
+            rust_engine::renderer::PostSettings { pixel_size: self.pixel_size, color_levels: 0, dither: 0.0, vignette: 0.35, scanlines: 0.0, palette: true }
         } else {
             rust_engine::renderer::PostSettings::default()
         }

@@ -4,9 +4,12 @@
 pub const SIZE: usize = 64;
 
 /// Names usable with the map `tex` command.
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 26] = [
     "dustfloor", "concrete", "brick", "sandstone", "plaster", "crate", "metal", "wood", "hazard", "tech", "darkmetal",
     "grime", "gunmetal",
+    // Quake-style set.
+    "q_stone", "q_brick", "q_metal", "q_floor", "q_tech", "q_wood", "q_rock", "q_rune", "q_trim", "q_crate", "lava",
+    "q_sky", "flame",
 ];
 
 fn hash(x: i32, y: i32, seed: u32) -> f32 {
@@ -201,6 +204,151 @@ pub fn texture(name: &str) -> Vec<u8> {
             let n = fbm(x, y, 131) * 0.15 + 0.85;
             let scratch = if (noise(x * 4, y, 16, 132) - 0.5).abs() < 0.01 { 1.25 } else { 1.0 };
             mul([1.0, 1.0, 1.0], n * scratch)
+        }),
+        // ---------------- Quake-style set ----------------
+        "q_stone" => generate(|x, y| {
+            // Big rough stone blocks with dark mortar, moss and cracks.
+            let (bw, bh) = (32, 32);
+            let row = y / bh;
+            let off = if row % 2 == 0 { 0 } else { 16 };
+            let bx = (x + off) % SIZE;
+            let id = hash((bx / bw) as i32, row as i32, 141);
+            let base = mix([0.36, 0.33, 0.29], [0.44, 0.40, 0.34], id);
+            let n = fbm(x, y, 142) * 0.45 + 0.65;
+            let moss = noise(x, y, 8, 143);
+            let col = mix(base, [0.28, 0.33, 0.2], ((moss - 0.62) * 3.0).clamp(0.0, 0.7));
+            let crack = if (noise(x, y, 16, 144) - 0.5).abs() < 0.02 { 0.55 } else { 1.0 };
+            let (lx, ly) = (bx % bw, y % bh);
+            let edge = if lx < 2 || ly < 2 { 0.4 } else if lx == 2 || ly == 2 { 1.15 } else if lx >= bw - 2 || ly >= bh - 2 { 0.7 } else { 1.0 };
+            mul(col, n * crack * edge)
+        }),
+        "q_brick" => generate(|x, y| {
+            let (bw, bh) = (16, 8);
+            let row = y / bh;
+            let off = if row % 2 == 0 { 0 } else { 8 };
+            let bx = (x + off) % SIZE;
+            let (lx, ly) = (bx % bw, y % bh);
+            if lx == 0 || ly == 0 {
+                return mul([0.16, 0.13, 0.11], fbm(x, y, 151) * 0.4 + 0.8);
+            }
+            let id = hash((bx / bw) as i32, row as i32, 152);
+            let base = mix([0.36, 0.2, 0.14], [0.48, 0.3, 0.2], id);
+            let soot = fbm(x, y, 153);
+            mul(base, (soot * 0.5 + 0.6) * if ly == 1 { 1.15 } else { 1.0 })
+        }),
+        "q_metal" => generate(|x, y| {
+            // Rusty brown metal panels with rivets and streaks.
+            let (pw, ph) = (32, 16);
+            let base = [0.42, 0.32, 0.22];
+            let rust = noise(x, y, 8, 161);
+            let streak = noise(x, y / 8, 32, 162) * 0.25;
+            let col = mix(base, [0.55, 0.3, 0.14], ((rust - 0.45) * 1.6).clamp(0.0, 1.0));
+            let n = fbm(x, y, 163) * 0.35 + 0.72 - streak * 0.5;
+            let (lx, ly) = (x % pw, y % ph);
+            let rivet = (lx == 3 || lx == pw - 4) && (ly == 3 || ly == ph - 4);
+            let edge = if lx == 0 || ly == 0 { 0.45 } else if lx == 1 || ly == 1 { 1.2 } else { 1.0 };
+            mul(col, n * edge * if rivet { 1.5 } else { 1.0 })
+        }),
+        "q_floor" => generate(|x, y| {
+            // Dark metal floor grating over blackness.
+            let (cx, cy) = (x % 8, y % 8);
+            let bar = cx < 2 || cy < 2;
+            let n = fbm(x, y, 171) * 0.3 + 0.75;
+            if bar {
+                let k = if cx == 0 || cy == 0 { 1.2 } else { 0.9 };
+                mul([0.5, 0.45, 0.38], n * k)
+            } else {
+                mul([0.2, 0.15, 0.11], n)
+            }
+        }),
+        "q_tech" => generate(|x, y| {
+            let base = [0.26, 0.28, 0.33];
+            let n = fbm(x, y, 181) * 0.3 + 0.75;
+            let (lx, ly) = (x % 32, y % 32);
+            if (12..20).contains(&lx) && (6..9).contains(&ly) {
+                return [0.85, 0.6, 0.25]; // amber indicator light
+            }
+            let groove = if lx == 0 || ly == 0 || (ly == 16 && lx > 4 && lx < 28) { 0.4 } else { 1.0 };
+            let vent = (20..28).contains(&ly) && lx % 4 == 0 && (6..26).contains(&lx);
+            mul(base, n * groove * if vent { 0.5 } else { 1.0 })
+        }),
+        "q_wood" => generate(|x, y| {
+            // Dark old wood beams.
+            let ph = 16;
+            let id = hash(0, (y / ph) as i32, 191);
+            let base = mix([0.26, 0.17, 0.1], [0.36, 0.24, 0.14], id);
+            let grain = noise(x, y / 2 + (y / ph) * 9, 16, 192) * 0.4 + 0.7;
+            let k = if y % ph == 0 { 0.4 } else if y % ph == 1 { 1.2 } else { 1.0 };
+            let nail = y % ph == ph / 2 && x % 32 == 4;
+            mul(base, grain * k * if nail { 1.8 } else { 1.0 })
+        }),
+        "q_rock" => generate(|x, y| {
+            let n = fbm(x, y, 201);
+            let n2 = noise(x, y, 16, 202);
+            let base = mix([0.22, 0.19, 0.16], [0.46, 0.4, 0.33], n);
+            mul(base, 0.75 + n2 * 0.4)
+        }),
+        "q_rune" => generate(|x, y| {
+            // Stone slab with a glowing rune carved in the middle.
+            let n = fbm(x, y, 211) * 0.35 + 0.7;
+            let base = [0.3, 0.28, 0.27];
+            let (dx, dy) = (x as i32 - 32, y as i32 - 32);
+            let ring = ((dx * dx + dy * dy) as f32).sqrt();
+            let carve = (ring - 18.0).abs() < 1.5
+                || (dx.abs() < 2 && dy.abs() < 14)
+                || ((dx - dy).abs() < 2 && dx.abs() < 10)
+                || ((dx + dy).abs() < 2 && dy > 0 && dy < 10);
+            if carve {
+                return [0.95, 0.55, 0.15];
+            }
+            let border = if x < 3 || y < 3 || x > 60 || y > 60 { 0.55 } else { 1.0 };
+            mul(base, n * border)
+        }),
+        "q_trim" => generate(|x, y| {
+            // Bronze trim with a repeating notch pattern.
+            let base = [0.62, 0.46, 0.24];
+            let n = fbm(x, y, 221) * 0.3 + 0.75;
+            let band = y % 16;
+            let notch = (x % 8 < 2) && (5..11).contains(&band);
+            let k = if band == 0 { 0.4 } else if band == 1 { 1.3 } else if band == 15 { 0.6 } else { 1.0 };
+            mul(base, n * k * if notch { 0.5 } else { 1.0 })
+        }),
+        "q_crate" => generate(|x, y| {
+            // Dark wooden box with metal corner bands.
+            let wood = [0.33, 0.22, 0.12];
+            let grain = noise(x, y / 5, 32, 231) * 0.3 + 0.7;
+            let band = x < 7 || y < 7 || x > 56 || y > 56;
+            let corner = !(14..=49).contains(&x) && !(14..=49).contains(&y);
+            if band || corner {
+                let n = fbm(x, y, 232) * 0.3 + 0.7;
+                let rivet = (x % 16 == 3) && !(7..=56).contains(&y) || (y % 16 == 3) && !(7..=56).contains(&x);
+                return mul([0.34, 0.33, 0.32], n * if rivet { 1.6 } else { 1.0 });
+            }
+            let plank = if (x - 7) % 10 == 0 { 0.5 } else { 1.0 };
+            mul(wood, grain * plank)
+        }),
+        "lava" => generate(|x, y| {
+            let n = fbm(x, y, 241);
+            let n2 = noise(x, y, 16, 242);
+            let heat = (n * 0.7 + n2 * 0.5).clamp(0.0, 1.0);
+            if heat > 0.62 {
+                mix([1.0, 0.55, 0.12], [1.0, 0.85, 0.35], (heat - 0.62) * 2.5)
+            } else {
+                mix([0.35, 0.06, 0.02], [0.85, 0.28, 0.05], heat / 0.62)
+            }
+        }),
+        "q_sky" => generate(|x, y| {
+            // Stormy purple-red clouds (tileable); bright parts become the
+            // front cloud layer.
+            let n = fbm(x, y, 251);
+            let n2 = noise(x, y, 8, 252);
+            let c = (n * 0.7 + n2 * 0.5 - 0.15).clamp(0.0, 1.0);
+            mix([0.1, 0.03, 0.1], [0.62, 0.3, 0.55], c * c * 1.3)
+        }),
+        "flame" => generate(|x, y| {
+            let n = fbm(x, y, 261);
+            let v = 1.0 - y as f32 / SIZE as f32;
+            mix([1.0, 0.45, 0.08], [1.0, 0.9, 0.5], (v * 0.6 + n * 0.4).clamp(0.0, 1.0))
         }),
         _ => generate(|x, y| if (x / 8 + y / 8) % 2 == 0 { [1.0, 0.0, 1.0] } else { [0.0, 0.0, 0.0] }), // missing texture
     }

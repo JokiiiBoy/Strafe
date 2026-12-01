@@ -139,6 +139,8 @@ pub enum GameEvent {
     Hit { shooter: u8, victim: u8, damage: u16, headshot: bool },
     Shot { shooter: u8, weapon: WeaponKind, from: Vec3, to: Vec3, impacts: Vec<(Vec3, Vec3)> },
     Info { text: String },
+    /// Killed by the world (lava, falling...).
+    Died { victim: u8, cause: String },
     RoundStart { round: u16 },
     RoundEnd { winner: Team },
     MatchOver { winner: u8, team: Team },

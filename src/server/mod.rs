@@ -60,6 +60,8 @@ struct Player {
     scoped_time: f32,
     /// Seconds of spawn protection left (ends early when shooting).
     protected: f32,
+    /// Fractional lava damage not yet applied.
+    burn: f32,
 }
 
 struct Round {
@@ -190,6 +192,7 @@ impl Server {
             last_yaw: 0.0,
             scoped_time: 0.0,
             protected: 0.0,
+            burn: 0.0,
         });
         let i = self.players.len() - 1;
         if self.cfg.mode == GameMode::Rounds && matches!(self.round.phase, RoundPhase::Live | RoundPhase::Ended) {
@@ -308,6 +311,7 @@ impl Server {
             self.process_cmd(i, cmd);
         }
 
+        self.apply_lava();
         self.update_mode();
 
         let frame = self.players.iter().map(|p| (p.id, p.state.mv.pos, p.state.mv.ducked, p.state.alive)).collect();
@@ -328,6 +332,33 @@ impl Server {
             self.events.pop_front();
         }
         self.send_snapshots();
+    }
+
+    /// Lava burns players standing in it (40 damage per second).
+    fn apply_lava(&mut self) {
+        const LAVA_DPS: f32 = 40.0;
+        for i in 0..self.players.len() {
+            let p = &mut self.players[i];
+            if !p.state.alive || !self.map.in_lava(p.state.mv.pos) {
+                p.burn = 0.0;
+                continue;
+            }
+            p.burn += LAVA_DPS * TICK_DT;
+            let whole = p.burn.floor();
+            p.burn -= whole;
+            p.state.health -= whole as i32;
+            if p.state.health <= 0 {
+                let rounds = self.cfg.mode == GameMode::Rounds && self.round.phase != RoundPhase::Warmup;
+                p.state.alive = false;
+                p.state.health = 0;
+                p.deaths += 1;
+                p.score -= 50;
+                p.respawn = if rounds { f32::INFINITY } else { RESPAWN_TIME };
+                let (victim, name) = (p.id, p.name.clone());
+                log::info!("{name} burned in lava");
+                self.push_event(GameEvent::Died { victim, cause: "lava".into() });
+            }
+        }
     }
 
     // ------------------------------------------------------------ game modes

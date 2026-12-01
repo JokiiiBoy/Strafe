@@ -27,7 +27,7 @@ pub struct HudState {
     pub damage_flash: f32,
     pub popup: Option<(String, String, f32)>,
     pub banner: Option<(String, f32)>,
-    pub killed_by: Option<(String, WeaponKind)>,
+    pub killed_by: Option<String>,
     pub speed_color: f32,
 }
 
@@ -95,13 +95,52 @@ pub fn color_for(mode: GameMode, team: Team, id: u8) -> [f32; 3] {
     }
 }
 
-const CROSSHAIR: Color = [0.3, 1.0, 0.4, 0.9];
-/// The classic amber HUD color.
-const AMBER: Color = [1.0, 0.66, 0.1, 0.92];
+const CROSSHAIR: Color = [0.95, 0.88, 0.7, 0.9];
+/// Gold status-bar numbers.
+const AMBER: Color = [1.0, 0.74, 0.28, 0.95];
 const LOW: Color = [1.0, 0.25, 0.15, 0.95];
 
 fn with_alpha(c: [f32; 3], a: f32) -> Color {
     [c[0], c[1], c[2], a]
+}
+
+/// Verb phrase for a kill message, varied per weapon.
+fn obituary(e: &KillFeedEntry) -> &'static str {
+    let pick = (e.killer.len() + e.victim.len() + e.tricks as usize) % 2;
+    match (e.weapon, pick) {
+        (WeaponKind::Rifle, 0) => "was perforated by",
+        (WeaponKind::Rifle, _) => "ate a burst from",
+        (WeaponKind::Pistol, 0) => "was capped by",
+        (WeaponKind::Pistol, _) => "caught a slug from",
+        (WeaponKind::Sniper, 0) => "was skewered by",
+        (WeaponKind::Sniper, _) => "got railed by",
+        (WeaponKind::Knife, 0) => "was carved up by",
+        (WeaponKind::Knife, _) => "was sliced open by",
+    }
+}
+
+/// An 8x8 pixel-art face that gets bloodier as health drops.
+fn draw_face(ui: &mut Ui, x: f32, y: f32, px: f32, health: i32) {
+    const FACE: [&str; 8] = ["..hhhh..", ".hssssh.", "hssssssh", "seesseess", "ssssnsss", "ssmmmmss", ".ssssss.", "..ssss.."];
+    let blood = if health > 66 { 0 } else if health > 33 { 1 } else { 2 };
+    for (row, line) in FACE.iter().enumerate() {
+        for (col, ch) in line.chars().take(8).enumerate() {
+            let mut c = match ch {
+                'h' => [0.28, 0.2, 0.12, 1.0],
+                's' => [0.86, 0.66, 0.5, 1.0],
+                'e' => if health > 33 { [0.1, 0.1, 0.1, 1.0] } else { [0.5, 0.1, 0.1, 1.0] },
+                'n' => [0.7, 0.5, 0.38, 1.0],
+                'm' => if health > 66 { [0.5, 0.25, 0.2, 1.0] } else { [0.25, 0.08, 0.06, 1.0] },
+                _ => continue,
+            };
+            let stain = ((row * 7 + col * 13) % 5) as i32;
+            if ch == 's' && stain < blood {
+                c = [0.55, 0.06, 0.04, 1.0];
+            }
+            ui.rect(x + col as f32 * px, y + row as f32 * px, px, px, c);
+        }
+    }
+    ui.rect_outline(x - px * 0.5, y - px * 0.5, px * 9.0, px * 9.0, px * 0.4, [0.45, 0.33, 0.2, 1.0]);
 }
 
 /// Diagonal line made of small squares (for the hitmarker).
@@ -187,22 +226,38 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     let panel = [0.0, 0.0, 0.0, 0.45];
-    // ---- health (bottom left), classic amber numbers without boxes ----
+    // ---- status bar: brown stone bar with face, health and ammo ----
+    let bar_h = 58.0 * s;
+    let by = h - bar_h;
+    ui.rect(0.0, by, w, bar_h, [0.17, 0.12, 0.08, 0.96]);
+    ui.rect(0.0, by, w, 3.0 * s, [0.45, 0.33, 0.2, 1.0]);
+    ui.rect(0.0, by + 3.0 * s, w, 2.0 * s, [0.08, 0.05, 0.03, 1.0]);
+    for i in 0..((w / (64.0 * s)) as i32 + 1) {
+        // Riveted panel seams.
+        let x = i as f32 * 64.0 * s;
+        ui.rect(x, by + 5.0 * s, 2.0 * s, bar_h, [0.1, 0.07, 0.05, 0.8]);
+        ui.rect(x + 6.0 * s, by + 10.0 * s, 3.0 * s, 3.0 * s, [0.5, 0.4, 0.28, 0.9]);
+    }
     if v.alive {
+        let fx = cx - 150.0 * s;
+        draw_face(ui, fx, by + 9.0 * s, 5.0 * s, v.health);
         let hc = if v.health > 25 { AMBER } else { LOW };
-        ui.text_shadow(24.0 * s, h - 56.0 * s, 32.0 * s, hc, "+");
-        ui.text_shadow(62.0 * s, h - 56.0 * s, 32.0 * s, hc, &format!("{}", v.health.max(0)));
+        ui.text_shadow(fx + 52.0 * s, by + 14.0 * s, 32.0 * s, hc, &format!("{:>3}", v.health.max(0)));
 
-        // ---- ammo (bottom right) ----
         let def = v.weapon.def();
+        let ax = cx + 70.0 * s;
+        ui.text_shadow(ax, by + 10.0 * s, 10.0 * s, [0.75, 0.6, 0.4, 1.0], def.short);
         if def.mag > 0 {
             let ammo_color = if v.mag == 0 { LOW } else { AMBER };
-            let mag = if v.reloading { "--".to_string() } else { format!("{}", v.mag) };
-            ui.text_right(w - 132.0 * s, h - 56.0 * s, 32.0 * s, ammo_color, &mag);
-            ui.text_shadow(w - 120.0 * s, h - 56.0 * s, 32.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.55], "|");
-            ui.text_shadow(w - 92.0 * s, h - 48.0 * s, 20.0 * s, AMBER, &format!("{}", v.reserve));
+            let mag = if v.reloading { " --".to_string() } else { format!("{:>3}", v.mag) };
+            ui.text_shadow(ax, by + 22.0 * s, 28.0 * s, ammo_color, &mag);
+            ui.text_shadow(ax + 100.0 * s, by + 30.0 * s, 16.0 * s, [0.75, 0.6, 0.4, 1.0], &format!("/{}", v.reserve));
         }
-        ui.text_right(w - 24.0 * s, h - 82.0 * s, 12.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.8], def.name);
+        if v.mode.is_team() && v.my_team != Team::None {
+            let c = v.my_team.color();
+            ui.rect(16.0 * s, by + 18.0 * s, 24.0 * s, 24.0 * s, [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7, 1.0]);
+            ui.rect_outline(16.0 * s, by + 18.0 * s, 24.0 * s, 24.0 * s, 2.0 * s, [0.45, 0.33, 0.2, 1.0]);
+        }
         if v.reloading {
             ui.text_centered(cx, cy + 40.0 * s, 14.0 * s, AMBER, "RELOADING");
         }
@@ -211,8 +266,8 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     // ---- speedometer (bottom center) ----
     let sc = hud.speed_color;
     let speed_col = if sc > 0.0 { [0.4, 1.0, 0.5, 0.95] } else if sc < 0.0 { [1.0, 0.45, 0.4, 0.95] } else { AMBER };
-    ui.text_centered(cx, h - 50.0 * s, 22.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
-    ui.text_centered(cx, h - 24.0 * s, 10.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.7], "UPS");
+    ui.text_centered(cx, h - bar_h - 34.0 * s, 18.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
+    ui.text_centered(cx, h - bar_h - 14.0 * s, 8.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.7], "UPS");
 
     // ---- top center: timer and team scores ----
     let mins = (v.time_left.max(0.0) / 60.0) as u32;
@@ -252,37 +307,35 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
     ui.text_shadow(10.0 * s, 10.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], &format!("{:.0} FPS  {:.0} MS", v.fps, v.ping));
 
-    // ---- kill feed (top right) ----
-    let mut y = 12.0 * s;
-    let fs = 12.0 * s;
+    // ---- obituaries (top left, old-school console style) ----
+    let fs = 11.0 * s;
+    let mut y = 30.0 * s;
+    let tan = [0.85, 0.72, 0.5];
     for e in &hud.feed {
         let fade = (6.0 - e.age).clamp(0.0, 1.0);
-        if let Some(info) = &e.info {
-            let wd = Ui::text_width(info, fs) + 16.0 * s;
-            ui.rect(w - wd - 12.0 * s, y, wd, fs + 10.0 * s, [0.0, 0.0, 0.0, 0.4 * fade]);
-            ui.text_shadow(w - wd - 4.0 * s, y + 5.0 * s, fs, [0.85, 0.85, 0.85, fade], info);
-        } else {
-            let weapon = format!(" [{}] ", e.weapon.def().short);
-            let tr: Vec<&str> = tricks::names(e.tricks);
-            let trick_text = if tr.is_empty() { String::new() } else { format!(" {}", tr.join(" ")) };
-            let total = Ui::text_width(&e.killer, fs)
-                + Ui::text_width(&weapon, fs)
-                + Ui::text_width(&e.victim, fs)
-                + Ui::text_width(&trick_text, fs)
-                + 16.0 * s;
-            let x0 = w - total - 12.0 * s;
-            let mine = e.killer_id == v.my_id || e.victim_id == v.my_id;
-            ui.rect(x0, y, total, fs + 10.0 * s, [0.0, 0.0, 0.0, 0.5 * fade]);
-            if mine {
-                ui.rect_outline(x0, y, total, fs + 10.0 * s, 2.0 * s, [0.9, 0.2, 0.2, fade]);
-            }
-            let mut x = x0 + 8.0 * s;
-            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(e.killer_color, fade), &e.killer);
-            x += ui.text_shadow(x, y + 5.0 * s, fs, [0.9, 0.9, 0.9, fade], &weapon);
-            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(e.victim_color, fade), &e.victim);
-            ui.text_shadow(x, y + 5.0 * s, fs, [1.0, 0.8, 0.2, fade], &trick_text);
+        let mut x = 10.0 * s;
+        if e.info.is_none() && (e.killer_id == v.my_id || e.victim_id == v.my_id) {
+            ui.text_shadow(2.0 * s, y, fs, [1.0, 0.35, 0.2, fade], ">");
         }
-        y += fs + 14.0 * s;
+        match &e.info {
+            Some(text) if e.victim.is_empty() => {
+                ui.text_shadow(x, y, fs, with_alpha(tan, fade), text);
+            }
+            Some(text) => {
+                x += ui.text_shadow(x, y, fs, with_alpha(e.victim_color, fade), &e.victim);
+                ui.text_shadow(x, y, fs, with_alpha(tan, fade), &format!(" {text}"));
+            }
+            None => {
+                x += ui.text_shadow(x, y, fs, with_alpha(e.victim_color, fade), &e.victim);
+                x += ui.text_shadow(x, y, fs, with_alpha(tan, fade), &format!(" {} ", obituary(e)));
+                x += ui.text_shadow(x, y, fs, with_alpha(e.killer_color, fade), &e.killer);
+                let tr = tricks::names(e.tricks);
+                if !tr.is_empty() {
+                    ui.text_shadow(x, y, fs, [1.0, 0.8, 0.25, fade], &format!("  {}", tr.join(" ")));
+                }
+            }
+        }
+        y += fs + 6.0 * s;
     }
 
     // ---- trick popup ----
@@ -304,10 +357,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
             ui.text_centered(cx, h - 114.0 * s, 14.0 * s, [1.0; 4], &format!("SPECTATING {name}"));
             ui.text_centered(cx, h - 94.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 1.0], "click for next player - you play next round");
         } else {
-            let msg = match &hud.killed_by {
-                Some((name, weapon)) => format!("Killed by {name} ({})", weapon.def().name),
-                None => "You died".to_string(),
-            };
+            let msg = hud.killed_by.clone().unwrap_or_else(|| "You died".to_string());
             ui.text_centered(cx, cy - 20.0 * s, 20.0 * s, [1.0, 0.4, 0.35, 1.0], &msg);
             let sub = if v.respawn_in < 0.0 { "You'll play next round".to_string() } else { format!("Respawning in {:.1}", v.respawn_in) };
             ui.text_centered(cx, cy + 14.0 * s, 14.0 * s, [0.9, 0.9, 0.9, 1.0], &sub);

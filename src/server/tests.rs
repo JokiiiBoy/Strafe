@@ -100,6 +100,25 @@ fn no_friendly_fire_in_team_modes() {
 }
 
 #[test]
+fn lava_burns_players_to_death() {
+    let mut server = quiet_server(ServerConfig::default());
+    server.set_bot_count(1);
+    server.players[0].bot = None;
+    let (lo, hi) = server.map.lava[0];
+    let mid = (lo + hi) * 0.5;
+    server.players[0].state.mv.pos = Vec3::new(mid.x, lo.y, mid.z);
+    for _ in 0..TICK_RATE * 2 {
+        server.apply_lava();
+    }
+    assert!(server.players[0].state.health < 30, "health {}", server.players[0].state.health);
+    for _ in 0..TICK_RATE * 2 {
+        server.apply_lava();
+    }
+    assert!(!server.players[0].state.alive);
+    assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Died { .. })));
+}
+
+#[test]
 fn admin_commands() {
     let mut server = quiet_server(ServerConfig::default());
     assert!(server.command("bots 3").contains('3'));

@@ -4,7 +4,7 @@ use rust_engine::glam::Vec2;
 use rust_engine::input::{Input, KeyCode, MouseButton};
 use rust_engine::ui::{Color, Ui};
 
-pub const ACCENT: Color = [1.0, 0.55, 0.2, 1.0];
+pub const ACCENT: Color = [0.92, 0.62, 0.26, 1.0];
 pub const TEXT: Color = [0.95, 0.95, 0.95, 1.0];
 pub const DIM: Color = [0.65, 0.67, 0.72, 1.0];
 
@@ -44,7 +44,8 @@ impl<'a> Gui<'a> {
     }
 
     pub fn panel(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        self.ui.rect(x, y, w, h, [0.04, 0.05, 0.08, 0.95]);
+        self.ui.rect(x, y, w, h, [0.09, 0.06, 0.04, 0.95]);
+        self.ui.rect_outline(x, y, w, h, 2.0 * self.s, [0.3, 0.21, 0.13, 1.0]);
         self.ui.rect(x, y, w, 3.0 * self.s, ACCENT);
     }
 
@@ -60,11 +61,11 @@ impl<'a> Gui<'a> {
     pub fn button_sel(&mut self, x: f32, y: f32, w: f32, h: f32, label: &str, selected: bool) -> bool {
         let hover = self.hovered(x, y, w, h);
         let bg = if selected {
-            [0.85, 0.45, 0.15, 0.95]
+            [0.62, 0.36, 0.14, 0.95]
         } else if hover {
-            [0.25, 0.27, 0.33, 0.95]
+            [0.3, 0.21, 0.14, 0.95]
         } else {
-            [0.12, 0.13, 0.17, 0.9]
+            [0.17, 0.12, 0.08, 0.92]
         };
         self.ui.rect(x, y, w, h, bg);
         if hover {

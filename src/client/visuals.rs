@@ -17,6 +17,44 @@ pub struct Meshes {
 /// Marks entities belonging to the loaded map.
 pub struct MapTag;
 
+/// A light whose brightness follows a flicker pattern.
+pub struct LightStyle {
+    pub style: u8,
+    pub base: f32,
+    pub phase: f32,
+}
+
+/// A torch flame (scales with its light's flicker).
+pub struct Flame {
+    pub style: u8,
+    pub phase: f32,
+    pub base_scale: Vec3,
+}
+
+/// Lava surface (gently bobs).
+pub struct LavaSurface {
+    pub base_y: f32,
+}
+
+/// Brightness patterns, sampled 10 times per second: 'a' = dark, 'm' =
+/// normal, 'z' = double brightness.
+const LIGHT_STYLES: [&str; 8] = [
+    "m",
+    "mmnmmlmnomlmmnmlnommlmn",
+    "acegikmoqsuwyywusqomkigeca",
+    "mmmmnmmmlmmmmnnmmmlkmm",
+    "zaazaazaazaa",
+    "ijklmnopqrqponmlkj",
+    "mnolmnmpmlmnomnl",
+    "mmmamammmmammamaa",
+];
+
+pub fn light_level(style: u8, time: f32) -> f32 {
+    let pattern = LIGHT_STYLES[style as usize % LIGHT_STYLES.len()].as_bytes();
+    let i = (time * 10.0) as usize % pattern.len();
+    (pattern[i].saturating_sub(b'a')) as f32 / 12.0
+}
+
 pub const PLAYER_COLORS: [[f32; 3]; 12] = [
     [0.95, 0.30, 0.25],
     [0.25, 0.55, 0.95],
@@ -384,11 +422,11 @@ impl Visuals {
             let _ = ctx.world.despawn(e);
         }
         // One mesh per (color, texture) group.
-        type Key = ([f32; 3], Option<(String, f32)>);
+        type Key = ([f32; 3], Option<(String, f32)>, f32);
         let mut groups: Vec<(Key, Mesh)> = Vec::new();
         for b in &map.brushes {
             let mesh = b.brush.mesh();
-            let key: Key = (b.color, b.texture.clone());
+            let key: Key = (b.color, b.texture.clone(), b.glow);
             let group = match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some(g) => g,
                 None => {
@@ -398,31 +436,89 @@ impl Visuals {
             };
             group.1.append(&mesh, Mat4::IDENTITY, Vec4::ONE);
         }
-        for ((c, tex), mesh) in groups {
+        for ((c, tex, glow), mesh) in groups {
             let handle = ctx.renderer.add_mesh(&mesh);
-            let base = Material::color(c[0], c[1], c[2]).with_roughness(0.95);
+            let base = Material::color(c[0], c[1], c[2]).with_roughness(0.95).with_emissive(glow);
             let material = match tex.and_then(|(name, tile)| self.textures.get(&name).map(|t| (*t, tile))) {
                 Some((t, tile)) => base.with_world_texture(t, tile),
                 None => base.with_roughness(0.85).with_grid(0.75, 1.0),
             };
             ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(handle, material), MapTag));
         }
+        let phase_of = |p: Vec3| (p.x * 1.7 + p.z * 3.1).abs() % 10.0;
         for l in &map.lights {
-            ctx.world.spawn((Transform::from_translation(l.pos), PointLight { color: l.color, intensity: l.intensity, range: l.range }, MapTag));
+            ctx.world.spawn((
+                Transform::from_translation(l.pos),
+                PointLight { color: l.color, intensity: l.intensity, range: l.range },
+                LightStyle { style: l.style, base: l.intensity, phase: phase_of(l.pos) },
+                MapTag,
+            ));
         }
-        // Old-school look: warm sun, hard shadows, dusty haze.
+        // Torches: an iron holder, a flame and a flickering light.
+        let holder = Material::color(0.2, 0.19, 0.18).with_roughness(0.6).with_metallic(0.5);
+        let flame_mat = match self.textures.get("flame") {
+            Some(&t) => Material::color(1.0, 1.0, 1.0).unlit().with_texture(t),
+            None => Material::color(1.0, 0.7, 0.3).unlit(),
+        };
+        for &(pos, style) in &map.torches {
+            let phase = phase_of(pos);
+            ctx.world.spawn((
+                Transform::from_translation(pos - Vec3::Y * 0.22).with_scale(Vec3::new(0.12, 0.32, 0.12)),
+                MeshRenderer::new(self.meshes.cube, holder),
+                MapTag,
+            ));
+            ctx.world.spawn((
+                Transform::from_translation(pos - Vec3::Y * 0.02).with_scale(Vec3::new(0.2, 0.06, 0.2)),
+                MeshRenderer::new(self.meshes.cube, holder),
+                MapTag,
+            ));
+            let base_scale = Vec3::new(0.16, 0.3, 0.16);
+            ctx.world.spawn((
+                Transform::from_translation(pos + Vec3::Y * 0.14).with_scale(base_scale),
+                MeshRenderer::new(self.meshes.sphere, flame_mat).without_shadows(),
+                Flame { style, phase, base_scale },
+                MapTag,
+            ));
+            ctx.world.spawn((
+                Transform::from_translation(pos + Vec3::Y * 0.3),
+                PointLight { color: Vec3::new(1.0, 0.58, 0.24), intensity: 16.0, range: 10.0 },
+                LightStyle { style, base: 16.0, phase },
+                MapTag,
+            ));
+        }
+        // Lava: glowing (unlit) textured surfaces.
+        for &(lo, hi) in &map.lava {
+            let mesh = rust_engine::collision::Brush::cuboid(lo, hi).mesh();
+            let handle = ctx.renderer.add_mesh(&mesh);
+            let mat = match self.textures.get("lava") {
+                Some(&t) => Material::color(1.0, 1.0, 1.0).unlit().with_world_texture(t, 3.0),
+                None => Material::color(1.0, 0.45, 0.1).unlit(),
+            };
+            ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(handle, mat).without_shadows(), LavaSurface { base_y: 0.0 }, MapTag));
+        }
+        // Old-school lighting; maps can override it (ambient/sunlight/sky/fog).
+        let env = &map.env;
         let l = &mut ctx.lighting;
         l.sun_direction = map.sun;
         l.shadow_extent = 35.0;
-        l.sun_intensity = 3.0;
-        l.sun_color = Vec3::new(1.0, 0.88, 0.7);
-        l.ambient_sky = Vec3::new(0.6, 0.62, 0.7);
-        l.ambient_ground = Vec3::new(0.38, 0.3, 0.22);
-        l.ambient_intensity = 0.5;
+        l.sun_intensity = env.sunlight.unwrap_or(3.0);
+        l.sun_color = Vec3::new(0.85, 0.75, 0.95);
+        l.ambient_sky = Vec3::new(0.6, 0.55, 0.62);
+        l.ambient_ground = Vec3::new(0.4, 0.3, 0.22);
+        l.ambient_intensity = env.ambient.unwrap_or(0.5);
         l.sky_zenith = Vec3::new(0.16, 0.3, 0.6);
         l.sky_horizon = Vec3::new(0.72, 0.64, 0.5);
-        l.fog_color = Vec3::new(0.62, 0.56, 0.45);
-        l.fog_density = 0.011;
+        let (fog_color, fog_density) = env.fog.unwrap_or(([0.62, 0.56, 0.45], 0.011));
+        l.fog_color = Vec3::from(fog_color);
+        l.fog_density = fog_density;
+        l.sky_texture = env.sky.as_ref().and_then(|s| self.textures.get(s).copied());
+        l.sky_scroll = 0.02;
+        l.sky_scale = 1.1;
+        if l.sky_texture.is_some() {
+            l.sky_horizon = Vec3::from(fog_color);
+        }
+        // Like the classics: no sun shadows in dim, torch-lit maps.
+        l.shadows = l.sun_intensity >= 1.5;
         l.soft_shadows = false;
     }
 
@@ -801,6 +897,21 @@ impl Visuals {
                 life,
                 EffectKind::Puff { age: 0.0, life, from: 0.07, to: 0.02, vel: jitter * 2.0 },
             );
+        }
+    }
+
+    /// Animate flickering lights, torch flames and lava.
+    pub fn update_lights(&mut self, ctx: &mut Context, time: f32) {
+        for (_, (light, style)) in ctx.world.query_mut::<(&mut PointLight, &LightStyle)>() {
+            light.intensity = style.base * light_level(style.style, time + style.phase);
+        }
+        for (_, (t, flame)) in ctx.world.query_mut::<(&mut Transform, &Flame)>() {
+            let level = light_level(flame.style, time + flame.phase).clamp(0.4, 1.6);
+            let wobble = ((time * 23.0 + flame.phase * 7.0).sin() * 0.08) + 1.0;
+            t.scale = flame.base_scale * Vec3::new(wobble, level * wobble, wobble);
+        }
+        for (_, (t, lava)) in ctx.world.query_mut::<(&mut Transform, &LavaSurface)>() {
+            t.translation.y = lava.base_y + (time * 0.8).sin() * 0.03;
         }
     }
 

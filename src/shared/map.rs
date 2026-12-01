@@ -11,7 +11,14 @@
 //! ramp  x0 y0 z0  x1 y1 z1  +x        # wedge rising toward +x / -x / +z / -z
 //! ridge x0 y0 z0  x1 y1 z1  x         # surf ramp: prism with its ridge along x or z
 //! spawn x y z yaw_degrees [red|blue]   # team spawns are used in team modes
-//! light x y z  r g b  intensity range
+//! light x y z  r g b  intensity range [style]   # style 0-9: flicker patterns
+//! glow  amount                        # self-illumination for following brushes (0 = off)
+//! torch x y z [style]                 # wall torch: flame plus flickering light
+//! lava  x0 y0 z0  x1 y1 z1            # lava surface (not solid) that burns players
+//! ambient intensity                   # ambient light level (default 0.35)
+//! sunlight intensity                  # sun strength (0 = none)
+//! sky texture_name                    # scrolling cloud sky
+//! fog r g b density
 //! ```
 
 use rust_engine::collision::{Axis, Brush, CollisionWorld};
@@ -24,6 +31,8 @@ pub struct MapBrush {
     pub color: [f32; 3],
     /// Texture name and tile size in meters.
     pub texture: Option<(String, f32)>,
+    /// Self-illumination (0 = lit normally).
+    pub glow: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +41,17 @@ pub struct MapLight {
     pub color: Vec3,
     pub intensity: f32,
     pub range: f32,
+    /// Flicker pattern (0 = steady).
+    pub style: u8,
+}
+
+/// Environment settings a map can override.
+#[derive(Debug, Clone, Default)]
+pub struct MapEnv {
+    pub ambient: Option<f32>,
+    pub sunlight: Option<f32>,
+    pub sky: Option<String>,
+    pub fog: Option<([f32; 3], f32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +68,10 @@ pub struct Map {
     pub world: CollisionWorld,
     pub spawns: Vec<Spawn>,
     pub lights: Vec<MapLight>,
+    pub torches: Vec<(Vec3, u8)>,
+    /// Lava volumes (min, max): drawn glowing, hurt players inside.
+    pub lava: Vec<(Vec3, Vec3)>,
+    pub env: MapEnv,
     pub sun: Vec3,
     pub source: String,
 }
@@ -71,6 +95,11 @@ impl Map {
         if side.is_empty() { self.spawns.clone() } else { side }
     }
 
+    /// Is a player standing (feet at `pos`) in lava?
+    pub fn in_lava(&self, pos: Vec3) -> bool {
+        self.lava.iter().any(|(lo, hi)| pos.x > lo.x && pos.x < hi.x && pos.z > lo.z && pos.z < hi.z && pos.y < hi.y + 0.05 && pos.y > lo.y - 0.5)
+    }
+
     pub fn parse(source: &str) -> anyhow::Result<Self> {
         let mut map = Map {
             name: "unnamed".into(),
@@ -78,11 +107,15 @@ impl Map {
             world: CollisionWorld::default(),
             spawns: Vec::new(),
             lights: Vec::new(),
+            torches: Vec::new(),
+            lava: Vec::new(),
+            env: MapEnv::default(),
             sun: Vec3::new(-0.4, -1.0, -0.3).normalize(),
             source: source.to_string(),
         };
         let mut color = [0.6, 0.6, 0.6];
         let mut texture: Option<(String, f32)> = None;
+        let mut glow = 0.0f32;
         for (n, raw) in source.lines().enumerate() {
             let line = raw.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -123,7 +156,7 @@ impl Map {
                 }
                 "box" => {
                     let (a, b) = corners(&nums(6)?);
-                    map.brushes.push(MapBrush { brush: Brush::cuboid(a, b), color, texture: texture.clone() });
+                    map.brushes.push(MapBrush { brush: Brush::cuboid(a, b), color, texture: texture.clone(), glow });
                 }
                 "ramp" => {
                     let (a, b) = corners(&nums(6)?);
@@ -134,7 +167,7 @@ impl Map {
                         Some("-z") => Axis::NegZ,
                         _ => return Err(err("ramp direction must be +x, -x, +z or -z")),
                     };
-                    map.brushes.push(MapBrush { brush: Brush::ramp(a, b, axis), color, texture: texture.clone() });
+                    map.brushes.push(MapBrush { brush: Brush::ramp(a, b, axis), color, texture: texture.clone(), glow });
                 }
                 "ridge" => {
                     let (a, b) = corners(&nums(6)?);
@@ -143,7 +176,7 @@ impl Map {
                         Some("z") => false,
                         _ => return Err(err("ridge axis must be x or z")),
                     };
-                    map.brushes.push(MapBrush { brush: Brush::ridge(a, b, along_x), color, texture: texture.clone() });
+                    map.brushes.push(MapBrush { brush: Brush::ridge(a, b, along_x), color, texture: texture.clone(), glow });
                 }
                 "spawn" => {
                     let v = nums(4)?;
@@ -155,12 +188,31 @@ impl Map {
                 }
                 "light" => {
                     let v = nums(8)?;
+                    let style = rest.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
                     map.lights.push(MapLight {
                         pos: Vec3::new(v[0], v[1], v[2]),
                         color: Vec3::new(v[3], v[4], v[5]),
                         intensity: v[6],
                         range: v[7],
+                        style,
                     });
+                }
+                "glow" => glow = nums(1)?[0].max(0.0),
+                "torch" => {
+                    let v = nums(3)?;
+                    let style = rest.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    map.torches.push((Vec3::new(v[0], v[1], v[2]), style));
+                }
+                "lava" => {
+                    let (a, b) = corners(&nums(6)?);
+                    map.lava.push((a.min(b), a.max(b)));
+                }
+                "ambient" => map.env.ambient = Some(nums(1)?[0]),
+                "sunlight" => map.env.sunlight = Some(nums(1)?[0]),
+                "sky" => map.env.sky = rest.first().map(|s| s.to_string()),
+                "fog" => {
+                    let v = nums(4)?;
+                    map.env.fog = Some(([v[0], v[1], v[2]], v[3]));
                 }
                 other => return Err(err(&format!("unknown command `{other}`"))),
             }

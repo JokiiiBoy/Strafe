@@ -106,15 +106,19 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 
 ## Old-school look
 
-STRAFE is made to look like a late-90s / early-2000s shooter:
+STRAFE looks like a mid-90s software-rendered shooter in the spirit of Quake: dark, brown and rusty, lit by torches and lava.
 
-- **Low-resolution rendering** with chunky pixels (pixel size 1–6x, default 3x).
-- A **limited color palette with ordered dithering**, like 16-bit color.
-- **Pixel-art textures** (64x64, nearest-neighbour, 16-bit color depth), generated in code: dusty floor tiles, sandstone, brick, concrete, plaster, X-braced crates, rusty diamond-plate metal, wood planks, hazard stripes, purple tech panels. Characters and guns get a grime layer.
-- **No anti-aliasing**, **hard blocky shadows**, warm sun and **dusty haze** in the distance.
-- The classic **amber HUD** numbers.
+- **256-color palette.** Every frame snaps to a fixed palette of 16 color ramps (browns, rust, olive, grays, blood, lava, gold...). Light fades to black in visible bands, like an old colormap. The palette is our own, not copied from any game.
+- **Chunky low-resolution pixels** (pixel size 1–6x, default 3x) and no anti-aliasing.
+- **Pixel-art textures** generated in code:
+  - Big mossy stone blocks with bronze trim, sooty brick, rusty riveted metal panels, metal floor grating, tech panels with amber lights.
+  - Dark wood beams, metal-banded crates, rock, and a glowing rune stone.
+  - Lava, and a stormy purple sky.
+- **Torches** on the walls with flickering light patterns, a pulsing rune light on the tower, and a **lava pit** that glows, and that kills you (40 damage/s).
+- **Two-layer scrolling cloud sky**, very low ambient light, no sun shadows, dark distance haze.
+- **Status bar** at the bottom with a pixel-art face that gets bloodier as you get hurt, big gold numbers, and **obituaries** in the corner ("Ziggy was perforated by Fragbot  HEADSHOT").
 
-Toggle it under *Settings → Retro filter* (or the Esc menu) and pick a pixel size. With the filter off, the textures, fog and hard shadows remain. The low resolution also makes the game run faster.
+Toggle the palette and pixel filter under *Settings → Retro filter* (or the Esc menu) and pick a pixel size.
 
 ![Textures](docs/textures.png)
 
@@ -212,12 +216,17 @@ Test bad connections with `--lag 100 --loss 5`.
 Maps are plain text built from convex brushes. See [`maps/arena.map`](maps/arena.map) and the format notes in [`src/shared/map.rs`](src/shared/map.rs):
 
 ```text
-tex tech 2                       # texture, repeating every 2 m (dustfloor, concrete, brick,
-                                 # sandstone, plaster, crate, metal, wood, hazard, tech, darkmetal)
+tex q_metal 2                    # texture, repeating every 2 m: q_stone q_brick q_metal q_floor
+                                 # q_tech q_wood q_rock q_rune q_trim q_crate (plus the older
+                                 # dustfloor concrete brick sandstone plaster crate metal wood hazard tech)
 color 1 1 1                      # tint (multiplies the texture)
 ridge 2 0 26   34 7 36  x        # 54 degree surf ramp
 ramp  22 0 -2.5  28 2.5 2.5 -x   # launch ramp
 box   -12 0 -7  -11.8 2.6 -1     # thin panel: wallbang spot
+glow 0.25                        # self-lit brushes (0 = off)
+torch -39.6 3 0 1                # wall torch with flicker style 1
+lava 24 -1 -24  36 -0.4 -12      # lava volume: glows and burns
+ambient 0.26                     # environment: ambient / sunlight / sky q_sky / fog r g b density
 spawn 8 0 24 -18                 # spawn for any mode
 spawn -20 0 -6 90 red            # team spawns for team modes
 ```
