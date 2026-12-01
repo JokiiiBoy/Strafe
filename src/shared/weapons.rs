@@ -335,6 +335,8 @@ pub struct WeaponState {
     pub zoom: u8,
     pub attack_held: bool,
     pub alt_held: bool,
+    /// Bit per [`WeaponKind`]: which weapons the player has.
+    pub owned: u16,
 }
 
 impl Default for WeaponState {
@@ -351,10 +353,47 @@ impl Default for WeaponState {
             zoom: 0,
             attack_held: false,
             alt_held: false,
+            owned: u16::MAX,
         };
         for w in WeaponKind::ALL {
             s.mags[w.index()] = w.def().mag;
             s.reserves[w.index()] = w.def().reserve;
+        }
+        s
+    }
+}
+
+impl WeaponState {
+    pub fn owns(&self, w: WeaponKind) -> bool {
+        self.owned & (1 << w.index()) != 0
+    }
+
+    /// Give a weapon (with full ammo). Returns false if it was already
+    /// owned and full.
+    pub fn give(&mut self, w: WeaponKind) -> bool {
+        let i = w.index();
+        let def = w.def();
+        let had = self.owns(w);
+        if had && self.mags[i] >= def.mag && self.reserves[i] >= def.reserve {
+            return false;
+        }
+        self.owned |= 1 << i;
+        self.mags[i] = def.mag;
+        self.reserves[i] = def.reserve;
+        true
+    }
+
+    /// Arena loadout: knife, Deagle, AK and translocator; power weapons are pickups.
+    pub fn arena_loadout() -> Self {
+        let mut s = Self { owned: 0, ..Self::default() };
+        for w in [WeaponKind::Knife, WeaponKind::Pistol, WeaponKind::Rifle, WeaponKind::Translocator] {
+            s.owned |= 1 << w.index();
+        }
+        for w in WeaponKind::ALL {
+            if !s.owns(w) {
+                s.mags[w.index()] = 0;
+                s.reserves[w.index()] = 0;
+            }
         }
         s
     }
@@ -460,7 +499,7 @@ pub fn step_weapon(
         ws.recoil_index = (ws.recoil_index - dt * 12.0).max(0.0);
     }
 
-    if let Some(kind) = input.select {
+    if let Some(kind) = input.select.filter(|k| ws.owns(*k)) {
         if kind != ws.current {
             ws.current = kind;
             ws.deploy = kind.def().deploy_time;

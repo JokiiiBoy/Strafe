@@ -17,7 +17,10 @@ use crate::shared::movement::{MoveConfig, CROUCH_EYE, STAND_EYE};
 use crate::shared::player::{buttons, freeze_cmd, hitboxes, ray_player, simulate, PlayerState, SimEvents, UserCmd};
 use crate::shared::protocol::{tricks, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
 use crate::shared::rules::{GameMode, RoundPhase, Team};
+use crate::shared::map::ItemKind;
+use crate::shared::projectile::{advance, translocate_destination, ProjState};
 use crate::shared::protocol::NetProjectile;
+use crate::shared::weapons::ProjectileKind;
 use crate::shared::weapons::{current_spread, recoil_offset, AltMode, FireMode, WeaponKind};
 use crate::shared::{DEFAULT_PORT, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, UNITS_PER_METER};
 use hud::{color_for, HudState, HudView, KillFeedEntry};
@@ -134,6 +137,16 @@ pub struct ClientGame {
     /// Projectiles from the newest snapshot and when it arrived.
     projectiles: Vec<NetProjectile>,
     projectiles_at: f64,
+    /// Our own projectiles shown instantly until the server's copy arrives.
+    fakes: Vec<(u16, ProjState)>,
+    next_fake: u16,
+    known_projectiles: Vec<u16>,
+    /// Predicted translocator teleports by command number.
+    teleports: HashMap<u32, Vec3>,
+    /// Map item availability from the newest snapshot.
+    items_up: Vec<bool>,
+    /// Chat being typed: (text, team only).
+    chat: Option<(String, bool)>,
     roster: Vec<NetPlayer>,
     remotes: Vec<Remote>,
     remote_steps: HashMap<u8, f32>,
@@ -201,6 +214,12 @@ impl ClientGame {
             snapshots: VecDeque::new(),
             projectiles: Vec::new(),
             projectiles_at: 0.0,
+            fakes: Vec::new(),
+            next_fake: 0,
+            known_projectiles: Vec::new(),
+            teleports: HashMap::new(),
+            items_up: Vec::new(),
+            chat: None,
             roster: Vec::new(),
             remotes: Vec::new(),
             remote_steps: HashMap::new(),
@@ -271,6 +290,10 @@ impl ClientGame {
         self.pending.clear();
         self.snapshots.clear();
         self.projectiles.clear();
+        self.fakes.clear();
+        self.teleports.clear();
+        self.items_up.clear();
+        self.chat = None;
         self.roster.clear();
         self.remotes.clear();
         self.pred = PlayerState::default();
@@ -394,6 +417,7 @@ impl ClientGame {
                     }
                 }
                 ServerMsg::Info(_) => {}
+                ServerMsg::MoveConfig(cfg) => self.move_cfg = cfg,
             }
         }
     }
@@ -417,8 +441,16 @@ impl ClientGame {
             self.team_scores = s.team_scores;
             self.frag_limit = s.frag_limit;
             self.snapshots.push_back((s.tick, s.players.clone()));
+            // A new server projectile of ours replaces the oldest matching fake.
+            for p in s.projectiles.iter().filter(|p| p.owner == self.my_id && !self.known_projectiles.contains(&p.id)) {
+                if let Some(i) = self.fakes.iter().position(|(_, f)| f.kind == p.kind) {
+                    self.fakes.remove(i);
+                }
+            }
+            self.known_projectiles = s.projectiles.iter().map(|p| p.id).collect();
             self.projectiles = s.projectiles;
             self.projectiles_at = self.clock;
+            self.items_up = s.items;
             while self.snapshots.front().is_some_and(|(t, _)| *t + 128 < s.tick) {
                 self.snapshots.pop_front();
             }
@@ -446,9 +478,15 @@ impl ClientGame {
         self.last_health = server_state.health;
 
         self.pending.retain(|c| c.seq > last_cmd);
+        self.teleports.retain(|seq, _| *seq > last_cmd);
         let mut st = server_state;
         for cmd in &self.pending {
             simulate(self.my_id, &mut st, cmd, &self.move_cfg, &map.world, TICK_DT);
+            // Replay predicted translocator teleports at the same command.
+            if let Some(dest) = self.teleports.get(&cmd.seq) {
+                st.mv.pos = *dest;
+                st.mv.on_ground = false;
+            }
         }
         if !was_alive && st.alive {
             self.yaw = st.yaw;
@@ -552,6 +590,43 @@ impl ClientGame {
                 info: Some(text),
                 age: 0.0,
             }),
+            GameEvent::Pickup { player, item } => {
+                let Some(it) = self.map.as_ref().and_then(|m| m.items.get(item as usize)).copied() else { return };
+                if let Some(up) = self.items_up.get_mut(item as usize) {
+                    *up = false;
+                }
+                ctx.audio.play_at(&self.sounds.pickup, it.pos, if player == self.my_id { 0.8 } else { 0.5 });
+                if player == self.my_id {
+                    self.push_info(format!("You got the {}", it.kind.name()), [1.0, 0.8, 0.3]);
+                }
+            }
+            GameEvent::Chat { from, text, team } => {
+                if team.is_some_and(|t| t != self.my_team()) {
+                    return;
+                }
+                let name = self.name_of(from);
+                let color = self.color_of(from);
+                let prefix = if team.is_some() { " (team):" } else { ":" };
+                ctx.audio.play(&self.sounds.hit, 0.2);
+                self.hud.feed.push(KillFeedEntry {
+                    killer: String::new(),
+                    killer_id: 0,
+                    victim: name,
+                    victim_id: from,
+                    killer_color: color,
+                    victim_color: color,
+                    weapon: WeaponKind::Knife,
+                    tricks: 0,
+                    info: Some(format!("{prefix} {text}")),
+                    age: -4.0,
+                });
+            }
+            GameEvent::Message { to, text } => {
+                if to.is_none() || to == Some(self.my_id) {
+                    self.push_info(text, [0.6, 0.9, 1.0]);
+                }
+            }
+            GameEvent::Banner { text } => self.hud.banner = Some((text, 3.5)),
             GameEvent::Died { victim, cause } => {
                 let name = self.name_of(victim);
                 if victim == self.my_id {
@@ -633,6 +708,21 @@ impl ClientGame {
         }
     }
 
+    fn push_info(&mut self, text: String, _color: [f32; 3]) {
+        self.hud.feed.push(KillFeedEntry {
+            killer: String::new(),
+            killer_id: 0,
+            victim: String::new(),
+            victim_id: 0,
+            killer_color: [1.0; 3],
+            victim_color: [1.0; 3],
+            weapon: WeaponKind::Knife,
+            tricks: 0,
+            info: Some(text),
+            age: -2.0,
+        });
+    }
+
     fn weapon_sound(&self, w: WeaponKind) -> &Sound {
         match w {
             WeaponKind::Rifle => &self.sounds.rifle,
@@ -665,6 +755,35 @@ impl ClientGame {
         }
         if !matches!(self.phase, Phase::Playing) {
             ctx.set_cursor_grabbed(false);
+            return;
+        }
+        // Chat: Y = everyone, U = team. While typing, game input is ignored.
+        if let Some((text, team)) = &mut self.chat {
+            let mut typed = input.typed_text().to_string();
+            if text.is_empty() && (typed == "y" || typed == "u" || typed == "Y" || typed == "U") {
+                typed.clear(); // the key that opened the chat
+            }
+            for c in typed.chars() {
+                if text.len() < 120 && (c.is_ascii_graphic() || c == ' ') {
+                    text.push(c);
+                }
+            }
+            if input.key_pressed(KeyCode::Backspace) {
+                text.pop();
+            }
+            if input.key_pressed(KeyCode::Enter) || input.key_pressed(KeyCode::NumpadEnter) {
+                let (text, team) = (text.clone(), *team);
+                self.chat = None;
+                if !text.trim().is_empty() {
+                    self.send(&ClientMsg::Chat { text, team });
+                }
+            } else if input.key_pressed(KeyCode::Escape) {
+                self.chat = None;
+            }
+            return;
+        }
+        if !self.paused && ctx.is_cursor_grabbed() && (input.key_pressed(KeyCode::KeyY) || input.key_pressed(KeyCode::KeyU)) {
+            self.chat = Some((String::new(), input.key_pressed(KeyCode::KeyU)));
             return;
         }
         if input.key_pressed(KeyCode::Escape) {
@@ -728,7 +847,7 @@ impl ClientGame {
 
     fn make_cmd(&mut self, ctx: &Context) -> UserCmd {
         let i = &ctx.input;
-        let active = ctx.is_cursor_grabbed() && !self.paused;
+        let active = ctx.is_cursor_grabbed() && !self.paused && self.chat.is_none();
         let mut cmd = UserCmd { yaw: self.yaw, pitch: self.pitch, ..Default::default() };
         if active {
             cmd.forward = i.axis(KeyCode::KeyS, KeyCode::KeyW) as i8;
@@ -829,6 +948,43 @@ impl ClientGame {
             }
             let projectile = shot.alt || !matches!(def.fire, FireMode::Hitscan);
             let rot = view_rotation(self.yaw, self.pitch);
+            // Predict our own projectiles and translocator teleports.
+            let launched = match (shot.alt, def.fire, def.alt) {
+                (true, _, AltMode::Projectile(kind, _)) => Some(kind),
+                (false, FireMode::Projectile(kind), _) => Some(kind),
+                (false, FireMode::Translocate, _) => {
+                    let ahead = ((self.clock - self.projectiles_at) as f32).clamp(0.0, 0.1);
+                    let disc = self
+                        .projectiles
+                        .iter()
+                        .find(|p| p.owner == self.my_id && p.kind == ProjectileKind::TransDisc)
+                        .map(|p| p.pos + p.vel * ahead);
+                    match disc {
+                        Some(disc) => {
+                            if let Some(dest) = translocate_destination(&map.world, disc, self.pred.mv.ducked) {
+                                let from = self.pred.mv.pos;
+                                self.teleports.insert(cmd.seq, dest);
+                                self.pred.mv.pos = dest;
+                                self.pred.mv.on_ground = false;
+                                self.prev_pred.mv.pos = dest;
+                                self.projectiles.retain(|p| !(p.owner == self.my_id && p.kind == ProjectileKind::TransDisc));
+                                ctx.audio.play(&self.sounds.teleport, 0.7);
+                                if let Some(v) = self.visuals.as_mut() {
+                                    v.teleport_flash(ctx, from);
+                                }
+                            }
+                            None
+                        }
+                        None => Some(ProjectileKind::TransDisc),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(kind) = launched {
+                self.fakes.retain(|(_, f)| !(kind == ProjectileKind::TransDisc && f.kind == kind));
+                self.next_fake = self.next_fake.wrapping_add(1);
+                self.fakes.push((0xF000 | (self.next_fake & 0x0FFF), ProjState::launch(kind, shot.origin, shot.dir)));
+            }
             if projectile && !matches!(def.alt, AltMode::Recall if shot.alt) {
                 // Rockets, grenades, shock balls and discs appear from the server; flash now.
                 if let Some(v) = self.visuals.as_mut() {
@@ -1010,15 +1166,37 @@ impl ClientGame {
 
         // Projectiles: newest snapshot, extrapolated to now (matches event timing).
         let ahead = ((self.clock - self.projectiles_at) as f32).clamp(0.0, 0.1);
-        let projectiles: Vec<_> = self
+        if let Some(map) = &self.map {
+            // Fly our predicted projectiles (world collisions only).
+            let steps = (dt / TICK_DT).ceil().max(1.0) as usize;
+            let step = dt / steps as f32;
+            self.fakes.retain_mut(|(_, f)| {
+                for _ in 0..steps {
+                    if advance(f, &map.world, step, |_, _, _| None).is_some() {
+                        return false;
+                    }
+                }
+                f.age < 2.0 || f.kind == ProjectileKind::TransDisc
+            });
+        }
+        let my_color = self.color_of(self.my_id);
+        let mut projectiles: Vec<_> = self
             .projectiles
             .iter()
             .map(|p| (p.id, p.kind, p.pos + p.vel * ahead, p.vel, self.color_of(p.owner)))
             .collect();
+        projectiles.extend(self.fakes.iter().map(|(id, f)| (*id, f.kind, f.pos, f.vel, my_color)));
         let time = ctx.time.elapsed();
+        let items: Vec<(usize, ItemKind, Vec3, bool)> = match &self.map {
+            Some(m) => m.items.iter().enumerate().map(|(k, it)| (k, it.kind, it.pos, self.items_up.get(k).copied().unwrap_or(false))).collect(),
+            None => Vec::new(),
+        };
         if let Some(v) = self.visuals.as_mut() {
             let cam = ctx.camera.position;
             v.update_projectiles(ctx, &projectiles, time, cam);
+            for (k, kind, pos, up) in items {
+                v.display_item(ctx, k as u32, kind, pos, up, time);
+            }
         }
 
         let remotes = self.remotes.clone();
@@ -1155,6 +1333,14 @@ impl ClientGame {
             server_name: self.server_name.clone(),
         };
         hud::draw(&mut ctx.ui, &self.hud, &view);
+        if let Some((text, team)) = &self.chat {
+            let size = ctx.ui.size();
+            let s = (size.y / 720.0).max(0.6);
+            let y = size.y - 58.0 * s - 40.0 * s;
+            ctx.ui.rect(8.0 * s, y, size.x * 0.5, 26.0 * s, [0.0, 0.0, 0.0, 0.6]);
+            let label = if *team { "say_team:" } else { "say:" };
+            ctx.ui.text_shadow(14.0 * s, y + 7.0 * s, 12.0 * s, [1.0, 0.8, 0.4, 1.0], &format!("{label} {text}_"));
+        }
     }
 
     /// Lineup of every outfit in different poses, with an orbiting camera.
@@ -1203,7 +1389,13 @@ impl ClientGame {
                 .with_uniform_scale(1.4);
             v.display_weapon(ctx, k as u32, w, at, true);
         }
+        // Pickups row.
+        let pickups = [ItemKind::Health, ItemKind::Mega, ItemKind::Weapon(WeaponKind::Rocket), ItemKind::Weapon(WeaponKind::Shock)];
+        for (k, kind) in pickups.into_iter().enumerate() {
+            v.display_item(ctx, 500 + k as u32, kind, Vec3::new(k as f32 * 1.6 - 2.4, 0.0, -7.0), true, t);
+        }
         let target = match focus {
+            Some(9) => Vec3::new(0.0, 0.8, -7.0),
             Some(8) => Vec3::new(0.0, 1.3, -4.5),
             Some(col) => Vec3::new(col as f32 * 1.6 - 4.8, 0.9, -2.0),
             None => Vec3::new(0.0, 0.9, 0.0),
@@ -1227,7 +1419,7 @@ impl ClientGame {
             size.y - 28.0 * s,
             10.0 * s,
             [0.8, 0.8, 0.8, 1.0],
-            "arrows: orbit / zoom    1-7: focus a pose    8: weapons    0: overview",
+            "arrows: orbit / zoom    1-7: poses    8: weapons    9: pickups    0: overview",
         );
         v.update_effects(ctx, None, dt);
     }
@@ -1275,7 +1467,7 @@ impl ClientGame {
         if g.button(ix, y, iw, 38.0 * s, "QUIT TO DESKTOP") {
             quit = true;
         }
-        g.label(ix, y0 + ph - 26.0 * s, 10.0, [0.6, 0.6, 0.65, 1.0], "1-9 weapons  T translocator  F inspect  M team  TAB scores");
+        g.label(ix, y0 + ph - 26.0 * s, 10.0, [0.6, 0.6, 0.65, 1.0], "1-9 weapons  T transloc  F inspect  Y/U chat  M team");
         drop(g);
         if leave {
             self.disconnect(ctx, None);
@@ -1341,6 +1533,9 @@ impl Game for ClientGame {
                 }
                 if i.key_pressed(KeyCode::Digit8) {
                     *focus = Some(8);
+                }
+                if i.key_pressed(KeyCode::Digit9) {
+                    *focus = Some(9);
                 }
                 let (t, orbit, dist, focus) = (*t, *orbit, *dist, *focus);
                 self.update_showcase(ctx, t, orbit, dist, focus, dt);

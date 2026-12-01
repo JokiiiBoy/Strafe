@@ -78,6 +78,7 @@ pub struct Sounds {
     pub lightning: Sound,
     pub transloc: Sound,
     pub teleport: Sound,
+    pub pickup: Sound,
 }
 
 impl Sounds {
@@ -139,6 +140,11 @@ impl Sounds {
                 (saw + n * 0.5) * (1.0 - t / 0.07)
             }),
             transloc: synth(0.16, 139, |t, _| sine(t, 1200.0 + t * 3000.0) * (-t * 14.0).exp()),
+            pickup: synth(0.3, 151, |t, _| {
+                let a = sine(t, 660.0) * (-t * 12.0).exp();
+                let b = if t > 0.07 { sine(t, 990.0) * (-(t - 0.07) * 10.0).exp() } else { 0.0 };
+                a + b
+            }),
             teleport: synth(0.45, 149, |t, n| {
                 (sine(t, 400.0 + t * 2400.0) * 0.7 + sine(t, 800.0 + t * 3600.0) * 0.4 + n * 0.1) * (1.0 - t / 0.45)
             }),

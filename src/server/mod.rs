@@ -5,6 +5,7 @@
 
 pub mod bots;
 pub mod config;
+pub mod plugins;
 
 use crate::shared::ballistics::trace_bullet;
 use crate::shared::map::Map;
@@ -14,12 +15,16 @@ use crate::shared::protocol::{
     tricks, ClientMsg, GameEvent, NetPlayer, OwnState, RoundInfo, ServerInfo, ServerMsg, Snapshot,
 };
 use crate::shared::rules::{GameMode, RoundPhase, Team};
+use crate::shared::projectile::{advance, translocate_destination, Detonation, ProjState};
 use crate::shared::protocol::NetProjectile;
 use crate::shared::weapons::{AltMode, Explosion, FireMode, ProjectileKind, Shot, WeaponKind, WeaponState, SHOCK_COMBO};
 use crate::shared::{MAX_PLAYERS, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, TICK_RATE};
 use bots::Bot;
-pub use config::ServerConfig;
-use rust_engine::glam::Vec3;
+pub use config::{Loadout, ServerConfig};
+use mlua::{Lua, MultiValue, Value};
+use plugins::{player_table, Action, PlayerView, Plugins, View};
+use crate::shared::map::ItemKind;
+use rust_engine::glam::{Vec2, Vec3};
 use rust_engine::net::NetSocket;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -63,18 +68,18 @@ struct Player {
     protected: f32,
     /// Fractional lava damage not yet applied.
     burn: f32,
+    /// Seconds until this player may chat again.
+    chat_wait: f32,
+    /// Fractional decay of health above 100 (mega health).
+    overheal: f32,
 }
 
 /// A rocket, grenade, shock ball or translocator disc in flight.
 struct Projectile {
     id: u16,
-    kind: ProjectileKind,
     owner: u8,
     team: Team,
-    pos: Vec3,
-    vel: Vec3,
-    age: f32,
-    resting: bool,
+    s: ProjState,
 }
 
 struct Round {
@@ -100,6 +105,22 @@ pub struct Server {
     quit: bool,
     projectiles: Vec<Projectile>,
     next_projectile: u16,
+    /// Respawn countdown per map item (0 = available).
+    items: Vec<f32>,
+    plugins: Option<Plugins>,
+    /// Movement settings clients were last told about.
+    sent_cfg: crate::shared::movement::MoveConfig,
+    clock: f64,
+    second: f32,
+}
+
+/// A plugin hook's return value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ret {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Str(String),
 }
 
 /// Ray vs sphere: distance along the (normalized) ray, if it hits.
@@ -140,7 +161,15 @@ impl Server {
             quit: false,
             projectiles: Vec::new(),
             next_projectile: 1,
+            items: Vec::new(),
+            plugins: None,
+            sent_cfg: crate::shared::movement::MoveConfig::default(),
+            clock: 0.0,
+            second: 0.0,
         };
+        server.items = vec![0.0; server.map.items.len()];
+        server.sent_cfg = server.cfg.move_cfg;
+        server.load_plugins();
         server.set_bot_count(server.cfg.bots);
         Ok(server)
     }
@@ -198,6 +227,265 @@ impl Server {
         self.players.iter().map(|p| p.kills as u32).sum()
     }
 
+    // ------------------------------------------------------------ plugins
+
+    fn load_plugins(&mut self) {
+        self.plugins = None;
+        if self.cfg.plugins.is_empty() {
+            return;
+        }
+        match Plugins::new() {
+            Ok(mut p) => {
+                p.load_dir(&self.cfg.plugins);
+                if !p.loaded.is_empty() {
+                    log::info!("plugins: {}", p.loaded.join(", "));
+                }
+                self.plugins = Some(p);
+            }
+            Err(e) => log::warn!("plugin system failed to start: {e}"),
+        }
+    }
+
+    fn player_view(&self, i: usize) -> PlayerView {
+        let p = &self.players[i];
+        PlayerView {
+            id: p.id,
+            name: p.name.clone(),
+            team: p.team,
+            score: p.score,
+            kills: p.kills,
+            deaths: p.deaths,
+            health: p.state.health,
+            alive: p.state.alive,
+            bot: p.bot.is_some(),
+            pos: p.state.mv.pos,
+            vel: p.state.mv.vel,
+            weapon: p.state.weapon.current,
+        }
+    }
+
+    fn view(&self) -> View {
+        View {
+            players: (0..self.players.len()).map(|i| self.player_view(i)).collect(),
+            map: self.map.name.clone(),
+            mode: self.cfg.mode.short().into(),
+            time: self.clock,
+        }
+    }
+
+    /// Run a plugin hook, apply what the plugins asked for, return their results.
+    fn hook(&mut self, event: &str, args: impl Fn(&Lua) -> mlua::Result<MultiValue<'_>>) -> Vec<Ret> {
+        let Some(plugins) = self.plugins.as_ref() else { return Vec::new() };
+        if !plugins.has_hook(event) {
+            return Vec::new();
+        }
+        plugins.set_view(self.view());
+        let rets = plugins
+            .emit(event, args)
+            .into_iter()
+            .map(|v| match v {
+                Value::Boolean(b) => Ret::Bool(b),
+                Value::Integer(n) => Ret::Num(n as f64),
+                Value::Number(n) => Ret::Num(n),
+                Value::String(s) => Ret::Str(s.to_str().unwrap_or("").to_string()),
+                _ => Ret::Nil,
+            })
+            .collect();
+        self.apply_plugin_actions();
+        rets
+    }
+
+    /// Hook called with one player table.
+    fn hook_player(&mut self, event: &str, i: usize) {
+        let pv = self.player_view(i);
+        self.hook(event, |lua| Ok(MultiValue::from_vec(vec![Value::Table(player_table(lua, &pv)?)])));
+    }
+
+    fn apply_plugin_actions(&mut self) {
+        let Some(plugins) = self.plugins.as_ref() else { return };
+        for action in plugins.take_actions() {
+            let find = |s: &Self, id: u8| s.players.iter().position(|p| p.id == id);
+            match action {
+                Action::Say(text) => self.push_event(GameEvent::Message { to: None, text }),
+                Action::Tell(id, text) => self.push_event(GameEvent::Message { to: Some(id), text }),
+                Action::Banner(text) => self.push_event(GameEvent::Banner { text }),
+                Action::SetHealth(id, hp) => {
+                    if let Some(i) = find(self, id) {
+                        if self.players[i].state.alive {
+                            self.players[i].state.health = hp.max(1);
+                        }
+                    }
+                }
+                Action::AddScore(id, n) => {
+                    if let Some(i) = find(self, id) {
+                        self.players[i].score += n;
+                    }
+                }
+                Action::Kill(id) => {
+                    if let Some(i) = find(self, id) {
+                        if self.players[i].state.alive {
+                            self.world_death(i, "will of the server");
+                        }
+                    }
+                }
+                Action::Teleport(id, pos) => {
+                    if let Some(i) = find(self, id) {
+                        let from = self.players[i].state.mv.pos;
+                        self.players[i].state.mv.pos = pos;
+                        self.push_event(GameEvent::Teleport { player: id, from, to: pos });
+                    }
+                }
+                Action::SetVelocity(id, vel) => {
+                    if let Some(i) = find(self, id) {
+                        self.players[i].state.mv.vel = vel;
+                        self.players[i].state.mv.on_ground = false;
+                    }
+                }
+                Action::Kick(id, reason) => {
+                    if let Some(i) = find(self, id) {
+                        if let (Some(addr), Some(sock)) = (self.players[i].addr, self.socket.as_mut()) {
+                            let _ = sock.send(addr, &ServerMsg::Reject { reason: reason.clone() });
+                        }
+                        self.remove_player(i, &format!("was kicked ({reason})"));
+                    }
+                }
+                Action::Command(line) => {
+                    let reply = self.command(&line);
+                    if !reply.is_empty() {
+                        log::info!("[plugin command] {reply}");
+                    }
+                }
+                Action::GiveWeapon(id, w, ammo) => {
+                    if let Some(i) = find(self, id) {
+                        let ws = &mut self.players[i].state.weapon;
+                        ws.give(w);
+                        if let Some(n) = ammo {
+                            ws.mags[w.index()] = n;
+                        }
+                    }
+                }
+                Action::SetWeapon(id, w) => {
+                    if let Some(i) = find(self, id) {
+                        let ws = &mut self.players[i].state.weapon;
+                        ws.give(w);
+                        ws.current = w;
+                        ws.zoom = 0;
+                        ws.reload = 0.0;
+                    }
+                }
+                Action::StripWeapons(id) => {
+                    if let Some(i) = find(self, id) {
+                        let ws = &mut self.players[i].state.weapon;
+                        ws.owned = 1 << WeaponKind::Knife.index();
+                        ws.current = WeaponKind::Knife;
+                        ws.zoom = 0;
+                        ws.reload = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove a player (after telling plugins).
+    fn remove_player(&mut self, i: usize, how: &str) {
+        self.hook_player("leave", i);
+        if i < self.players.len() {
+            let p = self.players.remove(i);
+            self.projectiles.retain(|q| q.owner != p.id || q.s.kind != ProjectileKind::TransDisc);
+            self.info(format!("{} {how}", p.name));
+        }
+    }
+
+    /// Kill a player without a killer (lava, own rocket, plugins).
+    fn world_death(&mut self, j: usize, cause: &str) {
+        let rounds = self.cfg.mode == GameMode::Rounds && self.round.phase != RoundPhase::Warmup;
+        let p = &mut self.players[j];
+        p.state.alive = false;
+        p.state.health = 0;
+        p.deaths += 1;
+        p.score -= 50;
+        p.respawn = if rounds { f32::INFINITY } else { RESPAWN_TIME };
+        let id = p.id;
+        log::info!("{} died ({cause})", p.name);
+        self.push_event(GameEvent::Died { victim: id, cause: cause.into() });
+        let pv = self.player_view(j);
+        let cause = cause.to_string();
+        self.hook("death", |lua| {
+            Ok(MultiValue::from_vec(vec![Value::Table(player_table(lua, &pv)?), Value::String(lua.create_string(&cause)?)]))
+        });
+    }
+
+    /// Let plugins change damage. Returns the (possibly modified) amount.
+    fn plugin_damage(&mut self, attacker: u8, victim: u8, damage: i32, weapon: WeaponKind) -> i32 {
+        let rets = self.hook("damage", |lua| {
+            Ok(MultiValue::from_vec(vec![
+                Value::Integer(attacker as i64),
+                Value::Integer(victim as i64),
+                Value::Integer(damage as i64),
+                Value::String(lua.create_string(weapon.def().name)?),
+            ]))
+        });
+        rets.iter().rev().find_map(|r| if let Ret::Num(n) = r { Some(n.round() as i32) } else { None }).unwrap_or(damage)
+    }
+
+    // ------------------------------------------------------------ items
+
+    fn item_active(&self, k: usize) -> bool {
+        !(self.cfg.loadout == Loadout::All && matches!(self.map.items[k].kind, ItemKind::Weapon(_)))
+    }
+
+    fn update_items(&mut self) {
+        for k in 0..self.map.items.len() {
+            self.items[k] = (self.items[k] - TICK_DT).max(0.0);
+            if self.items[k] > 0.0 || !self.item_active(k) {
+                continue;
+            }
+            let item = self.map.items[k];
+            let taker = (0..self.players.len()).find(|&i| {
+                let p = &self.players[i].state;
+                let d = p.mv.pos - item.pos;
+                p.alive && Vec2::new(d.x, d.z).length() < 1.0 && d.y.abs() < 1.3 && {
+                    match item.kind {
+                        ItemKind::Weapon(w) => !p.weapon.owns(w) || p.weapon.mags[w.index()] < w.def().mag,
+                        ItemKind::Health => p.health < 100,
+                        ItemKind::Mega => p.health < 200,
+                    }
+                }
+            });
+            let Some(i) = taker else { continue };
+            let st = &mut self.players[i].state;
+            match item.kind {
+                ItemKind::Weapon(w) => {
+                    let new = !st.weapon.owns(w);
+                    st.weapon.give(w);
+                    if new {
+                        st.weapon.current = w;
+                        st.weapon.deploy = w.def().deploy_time;
+                        st.weapon.zoom = 0;
+                        st.weapon.reload = 0.0;
+                    }
+                }
+                ItemKind::Health => st.health = (st.health + 25).min(100),
+                ItemKind::Mega => st.health = (st.health + 100).min(200),
+            }
+            self.items[k] = item.kind.respawn_time();
+            let id = self.players[i].id;
+            self.push_event(GameEvent::Pickup { player: id, item: k as u16 });
+            let pv = self.player_view(i);
+            self.hook("pickup", |lua| {
+                Ok(MultiValue::from_vec(vec![Value::Table(player_table(lua, &pv)?), Value::String(lua.create_string(item.kind.name())?)]))
+            });
+        }
+        // Health above 100 wears off at 1 per second.
+        for p in self.players.iter_mut().filter(|p| p.state.alive && p.state.health > 100) {
+            p.overheal += TICK_DT;
+            if p.overheal >= 1.0 {
+                p.overheal -= 1.0;
+                p.state.health -= 1;
+            }
+        }
+    }
+
     fn add_player(&mut self, id: u8, name: String, addr: Option<SocketAddr>, bot: Option<Bot>) {
         let team = if self.cfg.mode.is_team() { self.smaller_team() } else { Team::None };
         self.info(format!("{name} joined{}", if team == Team::None { String::new() } else { format!(" {}", team.name()) }));
@@ -223,6 +511,8 @@ impl Server {
             scoped_time: 0.0,
             protected: 0.0,
             burn: 0.0,
+            chat_wait: 0.0,
+            overheal: 0.0,
         });
         let i = self.players.len() - 1;
         if self.cfg.mode == GameMode::Rounds && matches!(self.round.phase, RoundPhase::Live | RoundPhase::Ended) {
@@ -230,6 +520,7 @@ impl Server {
         } else {
             self.respawn(i);
         }
+        self.hook_player("join", i);
     }
 
     /// Add or remove bots to reach `n`.
@@ -237,8 +528,7 @@ impl Server {
         let n = n.min(MAX_PLAYERS);
         while self.players.iter().filter(|p| p.bot.is_some()).count() > n {
             let i = self.players.iter().rposition(|p| p.bot.is_some()).unwrap();
-            let p = self.players.remove(i);
-            self.info(format!("{} left", p.name));
+            self.remove_player(i, "left");
         }
         while self.players.iter().filter(|p| p.bot.is_some()).count() < n && self.players.len() < MAX_PLAYERS {
             let Some(id) = self.free_id() else { break };
@@ -274,16 +564,21 @@ impl Server {
         }
         let spawn = spawns[best.1];
         let rounds = self.cfg.mode == GameMode::Rounds && self.round.phase != RoundPhase::Warmup;
+        let arena = self.cfg.loadout == Loadout::Arena;
         let p = &mut self.players[i];
-        let mut weapon = WeaponState::default();
+        let mut weapon = if arena { WeaponState::arena_loadout() } else { WeaponState::default() };
         if let Some(bot) = &mut p.bot {
-            weapon.current = bot.pick_weapon();
+            let want = bot.pick_weapon();
+            if weapon.owns(want) {
+                weapon.current = want;
+            }
         }
         p.state = PlayerState { mv: MoveState { pos: spawn.pos, ..Default::default() }, weapon, yaw: spawn.yaw, pitch: 0.0, health: 100, alive: true };
         p.last_yaw = spawn.yaw;
         p.yaw_history.clear();
         p.respawn = 0.0;
         p.protected = if rounds { 0.0 } else { SPAWN_PROTECTION };
+        self.hook_player("spawn", i);
     }
 
     // ------------------------------------------------------------ main loop
@@ -342,8 +637,27 @@ impl Server {
         }
 
         self.step_projectiles();
+        self.update_items();
         self.apply_lava();
         self.update_mode();
+        self.clock += TICK_DT as f64;
+        for p in &mut self.players {
+            p.chat_wait = (p.chat_wait - TICK_DT).max(0.0);
+        }
+        if let Some(p) = self.plugins.as_ref() {
+            p.set_view(self.view());
+            p.run_timers(self.clock);
+            self.apply_plugin_actions();
+        }
+        self.second += TICK_DT;
+        if self.second >= 1.0 {
+            self.second -= 1.0;
+            self.hook("second", |_| Ok(MultiValue::new()));
+        }
+        if self.cfg.move_cfg != self.sent_cfg {
+            self.sent_cfg = self.cfg.move_cfg;
+            self.broadcast(&ServerMsg::MoveConfig(self.cfg.move_cfg));
+        }
 
         let frame = self.players.iter().map(|p| (p.id, p.state.mv.pos, p.state.mv.ducked, p.state.alive)).collect();
         self.history.push_back((self.tick, frame));
@@ -356,8 +670,7 @@ impl Server {
             .filter(|&i| self.players[i].addr.is_some() && tick - self.players[i].last_heard > TIMEOUT_TICKS)
             .collect();
         for i in gone.into_iter().rev() {
-            let p = self.players.remove(i);
-            self.info(format!("{} timed out", p.name));
+            self.remove_player(i, "timed out");
         }
         while self.events.front().is_some_and(|(_, t, _)| tick - t > TICK_RATE * 3) {
             self.events.pop_front();
@@ -379,15 +692,7 @@ impl Server {
             p.burn -= whole;
             p.state.health -= whole as i32;
             if p.state.health <= 0 {
-                let rounds = self.cfg.mode == GameMode::Rounds && self.round.phase != RoundPhase::Warmup;
-                p.state.alive = false;
-                p.state.health = 0;
-                p.deaths += 1;
-                p.score -= 50;
-                p.respawn = if rounds { f32::INFINITY } else { RESPAWN_TIME };
-                let (victim, name) = (p.id, p.name.clone());
-                log::info!("{name} burned in lava");
-                self.push_event(GameEvent::Died { victim, cause: "lava".into() });
+                self.world_death(i, "lava");
             }
         }
     }
@@ -496,6 +801,7 @@ impl Server {
         }
         let round = self.round.number;
         self.push_event(GameEvent::RoundStart { round });
+        self.hook("round_start", |_| Ok(MultiValue::from_vec(vec![Value::Integer(round as i64)])));
     }
 
     fn end_round(&mut self, winner: Team) {
@@ -510,6 +816,7 @@ impl Server {
         self.round.timer = ROUND_END_TIME;
         log::info!("round {} won by {} ({}-{})", self.round.number, winner.name(), self.round.wins[0], self.round.wins[1]);
         self.push_event(GameEvent::RoundEnd { winner });
+        self.hook("round_end", |lua| Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(winner.name())?)])));
     }
 
     fn end_match(&mut self, team: Team) {
@@ -518,6 +825,10 @@ impl Server {
             log::info!("match over: team {} / top player {} ({} pts)", team.name(), w.name, w.score);
         }
         self.push_event(GameEvent::MatchOver { winner, team });
+        let name = self.players.iter().find(|p| p.id == winner).map(|p| p.name.clone()).unwrap_or_default();
+        self.hook("match_end", |lua| {
+            Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&name)?), Value::String(lua.create_string(team.name())?)]))
+        });
         self.restart();
     }
 
@@ -551,11 +862,25 @@ impl Server {
     /// Load a new map from source text and restart.
     pub fn load_map(&mut self, source: &str) -> anyhow::Result<()> {
         self.map = Map::parse(source)?;
+        self.items = vec![0.0; self.map.items.len()];
         self.cfg.map_source = source.to_string();
         self.history.clear();
         self.restart();
         self.broadcast_map();
         Ok(())
+    }
+
+    /// Send a message to every connected player (3 copies for reliability).
+    fn broadcast(&mut self, msg: &ServerMsg) {
+        let Some(mut socket) = self.socket.take() else { return };
+        for p in &self.players {
+            if let Some(addr) = p.addr {
+                for _ in 0..3 {
+                    let _ = socket.send(addr, msg);
+                }
+            }
+        }
+        self.socket = Some(socket);
     }
 
     fn broadcast_map(&mut self) {
@@ -602,7 +927,7 @@ impl Server {
         match cmd {
             "" => String::new(),
             "help" => "commands: status, say <msg>, kick <name|id>, bots <n>, mode <ffa|tdm|rounds>, map <file|default>, \
-                       restart, timelimit <s>, password [pw], hostname <name>, set <key> <value>, quit"
+                       restart, timelimit <s>, password [pw], hostname <name>, set <key> <value>, plugins [reload], quit"
                 .into(),
             "status" => {
                 let mut out = format!(
@@ -638,12 +963,12 @@ impl Server {
                 let idx = self.players.iter().position(|p| p.name.eq_ignore_ascii_case(arg) || p.id.to_string() == arg);
                 match idx {
                     Some(i) => {
-                        let p = self.players.remove(i);
-                        if let (Some(addr), Some(sock)) = (p.addr, self.socket.as_mut()) {
+                        let name = self.players[i].name.clone();
+                        if let (Some(addr), Some(sock)) = (self.players[i].addr, self.socket.as_mut()) {
                             let _ = sock.send(addr, &ServerMsg::Reject { reason: "kicked by admin".into() });
                         }
-                        self.info(format!("{} was kicked", p.name));
-                        format!("kicked {}", p.name)
+                        self.remove_player(i, "was kicked");
+                        format!("kicked {name}")
                     }
                     None => format!("no player `{arg}`"),
                 }
@@ -688,11 +1013,26 @@ impl Server {
                     Err(e) => e,
                 }
             }
+            "plugins" => {
+                if arg == "reload" {
+                    self.load_plugins();
+                }
+                match &self.plugins {
+                    Some(p) if !p.loaded.is_empty() => format!("plugins ({}): {}", p.dir().unwrap_or(""), p.loaded.join(", ")),
+                    _ => format!("no plugins loaded (folder: `{}`)", self.cfg.plugins),
+                }
+            }
             "quit" | "exit" => {
                 self.quit = true;
                 "shutting down".into()
             }
-            other => format!("unknown command `{other}` (try help)"),
+            other => {
+                let line = line.to_string();
+                let rets = self.hook("command", |lua| Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&line)?)])));
+                rets.into_iter()
+                    .find_map(|r| if let Ret::Str(s) = r { Some(s) } else { None })
+                    .unwrap_or_else(|| format!("unknown command `{other}` (try help)"))
+            }
         }
     }
 
@@ -780,6 +1120,37 @@ impl Server {
                     fresh.sort_by_key(|c| c.seq);
                     p.pending.extend(fresh);
                 }
+                ClientMsg::Chat { text, team } => {
+                    let Some(i) = idx else { continue };
+                    if self.players[i].chat_wait > 0.0 {
+                        continue;
+                    }
+                    self.players[i].chat_wait = 0.5;
+                    let text: String = text.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(120).collect();
+                    let text = text.trim().to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    self.socket = Some(socket);
+                    let pv = self.player_view(i);
+                    let t = text.clone();
+                    let rets = self.hook("chat", |lua| {
+                        Ok(MultiValue::from_vec(vec![
+                            Value::Table(player_table(lua, &pv)?),
+                            Value::String(lua.create_string(&t)?),
+                            Value::Boolean(team),
+                        ]))
+                    });
+                    socket = self.socket.take().unwrap();
+                    if rets.contains(&Ret::Bool(false)) {
+                        continue; // a plugin handled or blocked it
+                    }
+                    if let Some(p) = self.players.iter().find(|p| p.addr == Some(addr)) {
+                        log::info!("{}: {}", p.name, text);
+                        let (from, team) = (p.id, if team { Some(p.team) } else { None });
+                        self.push_event(GameEvent::Chat { from, text, team });
+                    }
+                }
                 ClientMsg::ChangeTeam { team } => {
                     if let Some(i) = idx {
                         self.change_team(i, team);
@@ -787,8 +1158,7 @@ impl Server {
                 }
                 ClientMsg::Disconnect => {
                     if let Some(i) = idx {
-                        let p = self.players.remove(i);
-                        self.info(format!("{} left", p.name));
+                        self.remove_player(i, "left");
                     }
                 }
             }
@@ -855,7 +1225,7 @@ impl Server {
         if shot.alt {
             match def.alt {
                 AltMode::Projectile(kind, _) => self.launch(shooter, &shot, kind),
-                AltMode::Recall => self.projectiles.retain(|p| !(p.kind == ProjectileKind::TransDisc && p.owner == shooter_id)),
+                AltMode::Recall => self.projectiles.retain(|p| !(p.s.kind == ProjectileKind::TransDisc && p.owner == shooter_id)),
                 _ => {}
             }
             return;
@@ -879,8 +1249,8 @@ impl Server {
                 .projectiles
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.kind == ProjectileKind::ShockBall)
-                .filter_map(|(i, p)| ray_sphere(shot.origin, shot.dir, p.pos, 0.6).map(|t| (i, t)))
+                .filter(|(_, p)| p.s.kind == ProjectileKind::ShockBall)
+                .filter_map(|(i, p)| ray_sphere(shot.origin, shot.dir, p.s.pos, 0.6).map(|t| (i, t)))
                 .filter(|(_, t)| *t < nearest_player)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((i, t)) = ball {
@@ -892,7 +1262,7 @@ impl Server {
                     to: shot.origin + shot.dir * t,
                     impacts: Vec::new(),
                 });
-                self.explode(shooter_id, WeaponKind::Shock, ball.pos, SHOCK_COMBO, true, None);
+                self.explode(shooter_id, WeaponKind::Shock, ball.s.pos, SHOCK_COMBO, true, None);
                 return;
             }
         }
@@ -935,6 +1305,7 @@ impl Server {
             let (wall_mult, walls) = path.at(dist);
             let mult = if headshot { def.headshot_mult } else { 1.0 };
             let damage = (def.damage * mult * def.falloff.powf(dist / 10.0) * wall_mult).round() as i32;
+            let damage = self.plugin_damage(shooter_id, victim_id, damage, shot.weapon);
             if damage <= 0 {
                 continue;
             }
@@ -957,41 +1328,37 @@ impl Server {
     // ------------------------------------------------------------ projectiles
 
     fn launch(&mut self, shooter: usize, shot: &Shot, kind: ProjectileKind) {
-        let p = kind.params();
         let owner = self.players[shooter].id;
         if kind == ProjectileKind::TransDisc {
-            self.projectiles.retain(|q| !(q.kind == ProjectileKind::TransDisc && q.owner == owner));
+            self.projectiles.retain(|q| !(q.s.kind == ProjectileKind::TransDisc && q.owner == owner));
         }
         let id = self.next_projectile;
         self.next_projectile = self.next_projectile.wrapping_add(1).max(1);
-        self.projectiles.push(Projectile {
-            id,
-            kind,
-            owner,
-            team: self.players[shooter].team,
-            pos: shot.origin + shot.dir * 0.2,
-            vel: shot.dir * p.speed + Vec3::Y * p.lift,
-            age: 0.0,
-            resting: false,
-        });
+        let mut p = Projectile { id, owner, team: self.players[shooter].team, s: ProjState::launch(kind, shot.origin, shot.dir) };
         self.push_event(GameEvent::Launch { shooter: owner, weapon: shot.weapon, alt: shot.alt });
+        // Fast-forward by half the shooter's round trip so the server copy is
+        // where their client (which shows it instantly) already draws it.
+        let catch_up = ((self.players[shooter].ping as f32 * 0.5 / 1000.0) / TICK_DT).round().min(8.0) as usize;
+        for _ in 0..catch_up {
+            if let Some(det) = self.advance(&mut p) {
+                self.detonate(p, det);
+                return;
+            }
+        }
+        self.projectiles.push(p);
     }
 
     /// Translocator: teleport to the disc if it's out, otherwise throw it.
     fn translocate(&mut self, i: usize, shot: &Shot) {
         let owner = self.players[i].id;
-        let Some(d) = self.projectiles.iter().position(|p| p.kind == ProjectileKind::TransDisc && p.owner == owner) else {
+        let Some(d) = self.projectiles.iter().position(|p| p.s.kind == ProjectileKind::TransDisc && p.owner == owner) else {
             self.launch(i, shot, ProjectileKind::TransDisc);
             return;
         };
-        let disc = self.projectiles[d].pos;
+        let disc = self.projectiles[d].s.pos;
         let ducked = self.players[i].state.mv.ducked;
         let half = crate::shared::movement::half_extents(ducked);
-        // Find room for the player's hull at (or just above) the disc.
-        let Some(feet) = (0..10)
-            .map(|k| Vec3::new(disc.x, disc.y - 0.1 + k as f32 * 0.15, disc.z))
-            .find(|f| !self.map.world.box_overlaps(*f + Vec3::Y * half.y, half))
-        else {
+        let Some(feet) = translocate_destination(&self.map.world, disc, ducked) else {
             return; // no room: the disc stays put
         };
         self.projectiles.remove(d);
@@ -1018,81 +1385,47 @@ impl Server {
         }
     }
 
+    /// One physics step for a projectile, including direct player hits.
+    fn advance(&self, p: &mut Projectile) -> Option<Detonation> {
+        let (owner, team) = (p.owner, p.team);
+        let players = &self.players;
+        advance(&mut p.s, &self.map.world, TICK_DT, |pos, dir, max| {
+            players
+                .iter()
+                .filter(|q| q.state.alive && q.id != owner && !(team != Team::None && q.team == team))
+                .filter_map(|q| ray_player(pos, dir, q.state.mv.pos, q.state.mv.ducked).filter(|(d, _)| *d <= max).map(|(d, _)| (d, q.id)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        })
+    }
+
+    fn detonate(&mut self, p: Projectile, det: Detonation) {
+        let weapon = match p.s.kind {
+            ProjectileKind::Rocket => WeaponKind::Rocket,
+            ProjectileKind::Grenade => WeaponKind::Grenade,
+            ProjectileKind::ShockBall => WeaponKind::Shock,
+            ProjectileKind::TransDisc => return,
+        };
+        if let Some(ex) = p.s.kind.explosion() {
+            self.explode(p.owner, weapon, det.pos, ex, false, det.direct);
+        }
+    }
+
     fn step_projectiles(&mut self) {
         // Discs vanish when their owner dies or leaves.
         let players = &self.players;
-        self.projectiles.retain(|p| {
-            p.kind != ProjectileKind::TransDisc || players.iter().any(|q| q.id == p.owner && q.state.alive)
+        self.projectiles.retain(|p| p.s.kind != ProjectileKind::TransDisc || players.iter().any(|q| q.id == p.owner && q.state.alive));
+        let mut list = std::mem::take(&mut self.projectiles);
+        let mut boom = Vec::new();
+        list.retain_mut(|p| match self.advance(p) {
+            Some(det) => {
+                boom.push((Projectile { id: p.id, owner: p.owner, team: p.team, s: p.s }, det));
+                false
+            }
+            None => true,
         });
-        let mut detonate: Vec<(usize, Vec3, Option<u8>)> = Vec::new();
-        for (idx, p) in self.projectiles.iter_mut().enumerate() {
-            let params = p.kind.params();
-            p.age += TICK_DT;
-            if p.age > params.fuse || p.pos.y < -30.0 {
-                detonate.push((idx, p.pos, None));
-                continue;
-            }
-            if p.resting {
-                continue;
-            }
-            p.vel.y -= params.gravity * TICK_DT;
-            let step = p.vel * TICK_DT;
-            let len = step.length();
-            if len < 1e-6 {
-                continue;
-            }
-            let dir = step / len;
-            // Direct player hits (not the owner, not teammates; discs pass through).
-            let mut player_hit: Option<(f32, u8)> = None;
-            if p.kind != ProjectileKind::TransDisc {
-                for q in players.iter().filter(|q| q.state.alive && q.id != p.owner) {
-                    if p.team != Team::None && q.team == p.team {
-                        continue;
-                    }
-                    if let Some((d, _)) = ray_player(p.pos, dir, q.state.mv.pos, q.state.mv.ducked) {
-                        if d <= len + params.radius && player_hit.is_none_or(|(best, _)| d < best) {
-                            player_hit = Some((d, q.id));
-                        }
-                    }
-                }
-            }
-            let tr = self.map.world.trace_box(p.pos, p.pos + step, Vec3::splat(params.radius));
-            let wall_dist = tr.fraction * len;
-            match player_hit {
-                Some((d, victim)) if d <= wall_dist + params.radius => {
-                    detonate.push((idx, p.pos + dir * d.min(len), Some(victim)));
-                }
-                _ if tr.fraction < 1.0 || tr.start_solid => {
-                    if params.bounce > 0.0 {
-                        p.pos = tr.end;
-                        let n = if tr.normal == Vec3::ZERO { Vec3::Y } else { tr.normal };
-                        p.vel = (p.vel - n * 2.0 * p.vel.dot(n)) * params.bounce;
-                        if n.y > 0.7 && p.vel.length() < 1.5 {
-                            if p.kind == ProjectileKind::TransDisc {
-                                p.resting = true;
-                            }
-                            p.vel = Vec3::ZERO;
-                        }
-                    } else {
-                        detonate.push((idx, tr.end, None));
-                    }
-                }
-                _ => p.pos += step,
-            }
-        }
-        detonate.sort_by_key(|d| std::cmp::Reverse(d.0));
-        detonate.dedup_by_key(|d| d.0);
-        for (idx, pos, direct) in detonate {
-            let p = self.projectiles.remove(idx);
-            let weapon = match p.kind {
-                ProjectileKind::Rocket => WeaponKind::Rocket,
-                ProjectileKind::Grenade => WeaponKind::Grenade,
-                ProjectileKind::ShockBall => WeaponKind::Shock,
-                ProjectileKind::TransDisc => continue,
-            };
-            if let Some(ex) = p.kind.explosion() {
-                self.explode(p.owner, weapon, pos, ex, false, direct);
-            }
+        self.projectiles = list;
+        for (p, det) in boom {
+            self.detonate(p, det);
         }
     }
 
@@ -1140,10 +1473,11 @@ impl Server {
             if p.protected > 0.0 {
                 continue;
             }
-            let damage = damage.round() as i32;
+            let damage = self.plugin_damage(owner, id, damage.round() as i32, weapon);
             if damage <= 0 {
                 continue;
             }
+            let p = &mut self.players[j];
             p.state.health -= damage;
             self.push_event(GameEvent::Hit { shooter: owner, victim: id, damage: damage as u16, headshot: false });
             if self.players[j].state.health > 0 {
@@ -1159,14 +1493,8 @@ impl Server {
                 }
                 _ => {
                     // Killed by their own explosion (or a player who left).
-                    let rounds = self.cfg.mode == GameMode::Rounds && self.round.phase != RoundPhase::Warmup;
-                    let p = &mut self.players[j];
-                    p.state.alive = false;
-                    p.deaths += 1;
-                    p.score -= 50;
-                    p.respawn = if rounds { f32::INFINITY } else { RESPAWN_TIME };
                     let cause = if is_owner { "blast of their own rocket" } else { "explosion" };
-                    self.push_event(GameEvent::Died { victim: id, cause: cause.into() });
+                    self.world_death(j, cause);
                 }
             }
         }
@@ -1231,6 +1559,16 @@ impl Server {
         }
         log::info!("{} killed {} with {} {:?}", self.players[k].name, self.players[v].name, weapon.def().name, tricks::names(flags));
         self.push_event(GameEvent::Kill { killer: killer_id, victim: victim_id, weapon, tricks: flags, score });
+        let (kv, vv) = (self.player_view(k), self.player_view(v));
+        let names: Vec<String> = tricks::names(flags).into_iter().map(String::from).collect();
+        self.hook("kill", |lua| {
+            Ok(MultiValue::from_vec(vec![
+                Value::Table(player_table(lua, &kv)?),
+                Value::Table(player_table(lua, &vv)?),
+                Value::String(lua.create_string(weapon.def().name)?),
+                Value::Table(lua.create_sequence_from(names.clone())?),
+            ]))
+        });
     }
 
     fn send_snapshots(&mut self) {
@@ -1268,10 +1606,11 @@ impl Server {
             rounds_to_win: self.cfg.rounds_to_win,
         };
         let time_left = if self.cfg.mode == GameMode::Rounds { self.round.timer.max(0.0) } else { self.time_left };
+        let items: Vec<bool> = (0..self.map.items.len()).map(|k| self.items[k] <= 0.0 && self.item_active(k)).collect();
         let projectiles: Vec<NetProjectile> = self
             .projectiles
             .iter()
-            .map(|p| NetProjectile { id: p.id, kind: p.kind, owner: p.owner, pos: p.pos, vel: if p.resting { Vec3::ZERO } else { p.vel } })
+            .map(|p| NetProjectile { id: p.id, kind: p.s.kind, owner: p.owner, pos: p.s.pos, vel: if p.s.resting { Vec3::ZERO } else { p.s.vel } })
             .collect();
         for p in &self.players {
             let Some(addr) = p.addr else { continue };
@@ -1290,6 +1629,7 @@ impl Server {
                 team_scores: self.team_scores,
                 frag_limit: self.cfg.frag_limit,
                 projectiles: projectiles.clone(),
+                items: items.clone(),
             };
             let _ = socket.send(addr, &ServerMsg::Snapshot(Box::new(snap)));
         }

@@ -14,6 +14,8 @@ sudo mkdir -p /opt/strafe/maps
 sudo install -m 755 target/release/strafe /opt/strafe/strafe
 sudo cp -n deploy/server.cfg /opt/strafe/server.cfg || true
 sudo cp maps/*.map /opt/strafe/maps/
+sudo mkdir -p /opt/strafe/plugins
+sudo cp -rn plugins/. /opt/strafe/plugins/ || true
 sudo install -m 644 deploy/strafe-server.service /etc/systemd/system/strafe-server.service
 
 echo "==> Starting service"

@@ -1,9 +1,10 @@
 use super::*;
+use crate::shared::map::ItemKind;
 use crate::shared::movement::MoveConfig;
 use crate::shared::player::buttons;
 
 fn quiet_server(cfg: ServerConfig) -> Server {
-    Server::new(cfg, false).unwrap()
+    Server::new(ServerConfig { plugins: String::new(), ..cfg }, false).unwrap()
 }
 
 #[test]
@@ -175,7 +176,7 @@ fn translocator_teleports_and_telefrags() {
     for _ in 0..TICK_RATE * 2 {
         server.step_projectiles();
     }
-    let disc = server.projectiles.iter().find(|p| p.kind == ProjectileKind::TransDisc).expect("disc").pos;
+    let disc = server.projectiles.iter().find(|p| p.s.kind == ProjectileKind::TransDisc).expect("disc").s.pos;
     // ...move the victim onto the disc, then teleport.
     server.players[1].state.mv.pos = Vec3::new(disc.x, 0.0, disc.z);
     server.fire(0, shot, server.tick as f32);
@@ -197,7 +198,7 @@ fn shock_combo_detonates_the_ball() {
     for _ in 0..(TICK_RATE as f32 * 0.32) as usize {
         server.step_projectiles();
     }
-    let ball_pos = server.projectiles[0].pos;
+    let ball_pos = server.projectiles[0].s.pos;
     let beam = shot_at(&server, 0, ball_pos, WeaponKind::Shock, false);
     server.fire(0, beam, server.tick as f32);
     assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Explosion { combo: true, .. })));
@@ -218,6 +219,89 @@ fn grenades_bounce_then_explode() {
         server.step_projectiles();
     }
     assert!(server.projectiles.is_empty(), "fuse should have run out");
+}
+
+#[test]
+fn arena_loadout_and_weapon_pickups() {
+    let mut server = duel();
+    for i in 0..2 {
+        server.respawn(i);
+        server.players[i].protected = 0.0;
+    }
+    let ws = server.players[0].state.weapon;
+    assert!(ws.owns(WeaponKind::Rifle) && ws.owns(WeaponKind::Translocator));
+    assert!(!ws.owns(WeaponKind::Rocket), "rockets are a pickup");
+    let k = server.map.items.iter().position(|it| it.kind == ItemKind::Weapon(WeaponKind::Rocket)).unwrap();
+    server.players[0].state.mv.pos = server.map.items[k].pos;
+    server.update_items();
+    let ws = server.players[0].state.weapon;
+    assert!(ws.owns(WeaponKind::Rocket) && ws.current == WeaponKind::Rocket);
+    assert!(server.items[k] > 0.0, "item should be taken");
+    for _ in 0..TICK_RATE * 16 {
+        server.update_items();
+    }
+    // Back after its respawn time (player full on rockets, so it stays).
+    assert_eq!(server.items[k], 0.0);
+}
+
+#[test]
+fn mega_health_overheals_then_wears_off() {
+    let mut server = duel();
+    let k = server.map.items.iter().position(|it| it.kind == ItemKind::Mega).unwrap();
+    server.players[0].state.mv.pos = server.map.items[k].pos;
+    server.update_items();
+    assert_eq!(server.players[0].state.health, 200);
+    server.players[0].state.mv.pos = Vec3::new(-20.0, 0.0, 30.0);
+    for _ in 0..TICK_RATE * 10 {
+        server.update_items();
+    }
+    assert!((189..=191).contains(&server.players[0].state.health), "{}", server.players[0].state.health);
+}
+
+#[test]
+fn plugins_hook_into_the_server() {
+    let mut server = duel();
+    let mut p = Plugins::new().unwrap();
+    p.load_source(
+        "test.lua",
+        r#"
+        strafe.on("damage", function(a, v, dmg, weapon) return dmg * 2 end)
+        strafe.on("kill", function(k, v, weapon, tricks) strafe.add_score(k.id, 1000) end)
+        strafe.on("command", function(line) if line == "hello" then return "hi from lua" end end)
+        "#,
+    )
+    .unwrap();
+    server.plugins = Some(p);
+    // A 36-damage AK body shot becomes 72.
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let shot = shot_at(&server, 0, target, WeaponKind::Rifle, false);
+    let shot = Shot { dir: (target - shot.origin).normalize(), ..shot };
+    server.fire(0, shot, server.tick as f32);
+    let hp = server.players[1].state.health;
+    assert!((25..=32).contains(&hp), "damage hook didn't double: {hp}");
+    server.fire(0, shot, server.tick as f32);
+    assert!(!server.players[1].state.alive);
+    assert!(server.players[0].score >= 1100, "kill hook score {}", server.players[0].score);
+    assert_eq!(server.command("hello"), "hi from lua");
+}
+
+#[test]
+fn movement_changes_are_sent_to_clients() {
+    let (mut server, addr, mut sock) = local_server(ServerConfig::default());
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "t".into(), password: String::new() }).unwrap();
+    for _ in 0..10 {
+        pump(&mut server, &mut sock);
+    }
+    server.command("set gravity 8");
+    let mut got = None;
+    for _ in 0..10 {
+        for m in pump(&mut server, &mut sock) {
+            if let ServerMsg::MoveConfig(cfg) = m {
+                got = Some(cfg.gravity);
+            }
+        }
+    }
+    assert_eq!(got, Some(8.0));
 }
 
 #[test]
@@ -250,7 +334,7 @@ fn pump(server: &mut Server, sock: &mut NetSocket) -> Vec<ServerMsg> {
 }
 
 fn local_server(cfg: ServerConfig) -> (Server, SocketAddr, NetSocket) {
-    let server = Server::new(ServerConfig { port: 0, ..cfg }, true).unwrap();
+    let server = Server::new(ServerConfig { port: 0, plugins: String::new(), ..cfg }, true).unwrap();
     let addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
     let sock = NetSocket::bind("127.0.0.1:0", PROTOCOL_ID).unwrap();
     (server, addr, sock)

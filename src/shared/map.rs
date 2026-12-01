@@ -19,10 +19,12 @@
 //! sunlight intensity                  # sun strength (0 = none)
 //! sky texture_name                    # scrolling cloud sky
 //! fog r g b density
+//! item  kind x y z                    # pickup: rocket grenade shock lightning awp health mega
 //! ```
 
 use rust_engine::collision::{Axis, Brush, CollisionWorld};
 use super::rules::Team;
+use super::weapons::WeaponKind;
 use rust_engine::glam::Vec3;
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,53 @@ pub struct MapLight {
     pub range: f32,
     /// Flicker pattern (0 = steady).
     pub style: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Weapon(WeaponKind),
+    /// +25 health (up to 100).
+    Health,
+    /// +100 health (up to 200, slowly wears off).
+    Mega,
+}
+
+impl ItemKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "rocket" | "rockets" => ItemKind::Weapon(WeaponKind::Rocket),
+            "grenade" | "grenades" => ItemKind::Weapon(WeaponKind::Grenade),
+            "shock" => ItemKind::Weapon(WeaponKind::Shock),
+            "lightning" => ItemKind::Weapon(WeaponKind::Lightning),
+            "awp" | "sniper" => ItemKind::Weapon(WeaponKind::Sniper),
+            "ak" | "rifle" => ItemKind::Weapon(WeaponKind::Rifle),
+            "deagle" | "pistol" => ItemKind::Weapon(WeaponKind::Pistol),
+            "health" => ItemKind::Health,
+            "mega" => ItemKind::Mega,
+            _ => return None,
+        })
+    }
+    /// Seconds until it comes back after being picked up.
+    pub fn respawn_time(self) -> f32 {
+        match self {
+            ItemKind::Weapon(_) => 15.0,
+            ItemKind::Health => 20.0,
+            ItemKind::Mega => 45.0,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ItemKind::Weapon(w) => w.def().name,
+            ItemKind::Health => "Health",
+            ItemKind::Mega => "Mega Health",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MapItem {
+    pub kind: ItemKind,
+    pub pos: Vec3,
 }
 
 /// Environment settings a map can override.
@@ -69,6 +118,7 @@ pub struct Map {
     pub spawns: Vec<Spawn>,
     pub lights: Vec<MapLight>,
     pub torches: Vec<(Vec3, u8)>,
+    pub items: Vec<MapItem>,
     /// Lava volumes (min, max): drawn glowing, hurt players inside.
     pub lava: Vec<(Vec3, Vec3)>,
     pub env: MapEnv,
@@ -108,6 +158,7 @@ impl Map {
             spawns: Vec::new(),
             lights: Vec::new(),
             torches: Vec::new(),
+            items: Vec::new(),
             lava: Vec::new(),
             env: MapEnv::default(),
             sun: Vec3::new(-0.4, -1.0, -0.3).normalize(),
@@ -206,6 +257,18 @@ impl Map {
                 "lava" => {
                     let (a, b) = corners(&nums(6)?);
                     map.lava.push((a.min(b), a.max(b)));
+                }
+                "item" => {
+                    let kind = rest.first().and_then(|k| ItemKind::parse(k)).ok_or_else(|| err("unknown item kind"))?;
+                    let v: Vec<f32> = rest[1..]
+                        .iter()
+                        .take(3)
+                        .map(|s| s.parse::<f32>().map_err(|_| err("bad number")))
+                        .collect::<anyhow::Result<_>>()?;
+                    if v.len() < 3 {
+                        return Err(err("item needs kind x y z"));
+                    }
+                    map.items.push(MapItem { kind, pos: Vec3::new(v[0], v[1], v[2]) });
                 }
                 "ambient" => map.env.ambient = Some(nums(1)?[0]),
                 "sunlight" => map.env.sunlight = Some(nums(1)?[0]),

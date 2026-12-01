@@ -13,6 +13,7 @@ pub enum ClientMsg {
     /// Ask for server info (server browser). Answered even when not connected.
     Query { nonce: u32 },
     ChangeTeam { team: Team },
+    Chat { text: String, team: bool },
     /// The most recent commands (redundant copies survive packet loss).
     Input { cmds: Vec<UserCmd>, ack_event: u32, client_time: f64, rtt_ms: u16 },
     Disconnect,
@@ -26,6 +27,8 @@ pub enum ServerMsg {
     Info(ServerInfo),
     /// The server switched map or mode; reload.
     ChangeMap { map: String, mode: GameMode },
+    /// Movement settings changed (keeps client prediction in sync).
+    MoveConfig(MoveConfig),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +69,8 @@ pub struct Snapshot {
     pub team_scores: [i32; 2],
     pub frag_limit: u16,
     pub projectiles: Vec<NetProjectile>,
+    /// Which map items are currently available.
+    pub items: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +166,14 @@ pub enum GameEvent {
     Teleport { player: u8, from: Vec3, to: Vec3 },
     /// A projectile weapon fired (for sounds and muzzle flashes).
     Launch { shooter: u8, weapon: WeaponKind, alt: bool },
+    /// Someone picked up a map item.
+    Pickup { player: u8, item: u16 },
+    /// Chat line from a player (team chat is shown to teammates only).
+    Chat { from: u8, text: String, team: Option<Team> },
+    /// Server/plugin message, to everyone or one player.
+    Message { to: Option<u8>, text: String },
+    /// Big centered message (plugins).
+    Banner { text: String },
     /// Killed by the world (lava, falling...).
     Died { victim: u8, cause: String },
     RoundStart { round: u16 },

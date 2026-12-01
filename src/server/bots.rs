@@ -100,9 +100,11 @@ impl Bot {
         self.want
     }
 
+    /// Wander toward a random spawn point or item pickup.
     fn new_target(&mut self, map: &Map) {
-        let i = (self.rand() * map.spawns.len() as f32) as usize % map.spawns.len();
-        self.target = map.spawns[i].pos;
+        let n = map.spawns.len() + map.items.len();
+        let i = (self.rand() * n as f32) as usize % n;
+        self.target = if i < map.spawns.len() { map.spawns[i].pos } else { map.items[i - map.spawns.len()].pos };
         self.target_time = 0.0;
     }
 
@@ -121,8 +123,18 @@ impl Bot {
             self.yaw = me.yaw;
             return cmd;
         }
-        if me.weapon.current != self.want {
-            cmd.select = self.want.slot();
+        // Use the preferred weapon if owned and loaded, else the best one we have.
+        let has = |w: WeaponKind| me.weapon.owns(w) && (w.def().mag == 0 || me.weapon.mags[w.index()] > 0 || me.weapon.reserves[w.index()] > 0);
+        let want = if has(self.want) {
+            self.want
+        } else {
+            [WeaponKind::Rocket, WeaponKind::Shock, WeaponKind::Lightning, WeaponKind::Grenade, WeaponKind::Sniper, WeaponKind::Rifle, WeaponKind::Pistol]
+                .into_iter()
+                .find(|w| has(*w))
+                .unwrap_or(WeaponKind::Knife)
+        };
+        if me.weapon.current != want {
+            cmd.select = want.slot();
         }
         let eye = me.mv.eye();
 

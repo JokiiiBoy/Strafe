@@ -16,10 +16,22 @@
 //! freezetime   3
 //! airaccel     100
 //! autobhop     1
+//! gravity      20.32
+//! loadout      arena             # arena = power weapons are pickups | all
+//! plugins      plugins           # folder with *.lua plugins ("" = none)
 //! ```
 
 use crate::shared::movement::MoveConfig;
 use crate::shared::rules::GameMode;
+
+/// What players spawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loadout {
+    /// Knife, Deagle, AK and translocator; power weapons are map pickups.
+    Arena,
+    /// Every weapon, always (no weapon pickups).
+    All,
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -38,6 +50,9 @@ pub struct ServerConfig {
     pub rounds_to_win: u16,
     pub round_time: f32,
     pub freeze_time: f32,
+    pub loadout: Loadout,
+    /// Folder with `*.lua` plugins ("" = no plugins).
+    pub plugins: String,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +72,8 @@ impl Default for ServerConfig {
             rounds_to_win: 8,
             round_time: 115.0,
             freeze_time: 3.0,
+            loadout: Loadout::Arena,
+            plugins: "plugins".into(),
         }
     }
 }
@@ -87,6 +104,17 @@ impl ServerConfig {
             "freezetime" => self.freeze_time = num(value)?.max(0.0),
             "airaccel" | "airaccelerate" => self.move_cfg.air_accelerate = num(value)?,
             "autobhop" => self.move_cfg.auto_bhop = !matches!(value, "0" | "false" | "off" | "no"),
+            "gravity" => self.move_cfg.gravity = num(value)?.max(0.0),
+            "maxspeed" => self.move_cfg.max_speed = num(value)?.max(0.5),
+            "jumpspeed" => self.move_cfg.jump_speed = num(value)?.max(0.0),
+            "loadout" => {
+                self.loadout = match value {
+                    "arena" | "pickups" => Loadout::Arena,
+                    "all" | "full" => Loadout::All,
+                    _ => return Err(format!("loadout must be arena or all, got `{value}`")),
+                }
+            }
+            "plugins" => self.plugins = value.to_string(),
             other => return Err(format!("unknown setting `{other}`")),
         }
         Ok(())

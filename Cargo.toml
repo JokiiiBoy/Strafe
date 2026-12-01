@@ -17,6 +17,8 @@ serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
+# Server plugins (Lua 5.4, compiled in; no system Lua needed).
+mlua = { version = "0.9", features = ["lua54", "vendored", "send"] }
 
 [profile.dev.package."*"]
 opt-level = 2

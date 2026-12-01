@@ -931,6 +931,51 @@ impl Visuals {
         }
     }
 
+    /// Map pickups: floating spinning weapons, health crates, mega health orb.
+    pub fn display_item(&mut self, ctx: &mut Context, slot: u32, kind: crate::shared::map::ItemKind, pos: Vec3, visible: bool, time: f32) {
+        use crate::shared::map::ItemKind;
+        let bob = (time * 2.0 + slot as f32).sin() * 0.08;
+        let spin = Quat::from_rotation_y(time * 1.5 + slot as f32);
+        match kind {
+            ItemKind::Weapon(w) => {
+                let at = Transform::from_translation(pos + Vec3::Y * (0.7 + bob)).with_rotation(spin).with_uniform_scale(1.3);
+                self.display_weapon(ctx, 1000 + slot, w, at, visible);
+            }
+            ItemKind::Health | ItemKind::Mega => {
+                let key = 2000 + slot;
+                if !self.displays.contains_key(&key) {
+                    let e = if kind == ItemKind::Health {
+                        let mut m = Mesh::default();
+                        m.append(&Mesh::beveled_box(Vec3::splat(0.4), 0.04), Mat4::IDENTITY, srgb(0.9, 0.9, 0.88));
+                        for (s, r) in [(Vec3::new(0.3, 0.1, 0.42), 0.0), (Vec3::new(0.1, 0.3, 0.42), 0.0)] {
+                            let _ = r;
+                            m.add_box(Vec3::ZERO, s, Quat::IDENTITY, srgb(0.8, 0.1, 0.08));
+                            m.add_box(Vec3::ZERO, Vec3::new(s.z, s.y, s.x), Quat::IDENTITY, srgb(0.8, 0.1, 0.08));
+                        }
+                        let h = ctx.renderer.add_mesh(&m);
+                        ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(h, Material::color(1.0, 1.0, 1.0).with_roughness(0.6))))
+                    } else {
+                        ctx.world.spawn((
+                            Transform::IDENTITY,
+                            MeshRenderer::new(self.meshes.sphere, Material::color(0.25, 0.45, 1.0).with_emissive(0.45)),
+                            PointLight { color: Vec3::new(0.4, 0.6, 1.0), intensity: 8.0, range: 5.0 },
+                        ))
+                    };
+                    self.displays.insert(key, (e, None));
+                }
+                let (e, _) = self.displays[&key];
+                let scale = if kind == ItemKind::Mega { 0.55 + (time * 4.0).sin() * 0.05 } else { 1.0 };
+                if let Ok((t, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(e) {
+                    *t = Transform::from_translation(pos + Vec3::Y * (0.5 + bob)).with_rotation(spin).with_uniform_scale(scale);
+                    r.visible = visible;
+                }
+                if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(e) {
+                    l.intensity = if visible { 8.0 } else { 0.0 };
+                }
+            }
+        }
+    }
+
     /// Fireball, smoke and a light flash. The shock combo is a purple blast.
     pub fn explosion(&mut self, ctx: &mut Context, pos: Vec3, radius: f32, combo: bool) {
         let (core, light) = if combo {

@@ -62,8 +62,20 @@ The dedicated server has an **admin console**. Type into the terminal:
 | `map <file>` / `map default` | change map live (clients download it automatically) |
 | `restart` | restart the match |
 | `password [pw]` | set or clear the password |
-| `set <key> <value>` | change any server.cfg setting live (e.g. `set airaccel 12`) |
+| `set <key> <value>` | change any server.cfg setting live (e.g. `set airaccel 12`, `set gravity 8`); players' movement updates instantly |
+| `plugins` / `plugins reload` | list or reload Lua plugins |
 | `quit` | |
+
+**Plugins.** Drop Lua scripts into `plugins/` to add chat commands, game modes and announcements. Two come enabled (`welcome.lua` with `!help !stats !time !top`, and killing-spree banners); `plugins/examples/` has low gravity, instagib and vampire mods to copy in. Plugins run sandboxed (no file or OS access). The whole API is in [`plugins/README.md`](plugins/README.md):
+
+```lua
+strafe.on("chat", function(p, text)
+    if text == "!rocket" then strafe.give_weapon(p.id, "rocket") return false end
+end)
+strafe.on("kill", function(killer, victim, weapon, tricks)
+    if #tricks >= 3 then strafe.banner(killer.name .. " pulled off a " .. table.concat(tricks, " + ")) end
+end)
+```
 
 **Run it as a service** (Linux with systemd): `./deploy/install-server.sh` builds it, installs to `/opt/strafe`, creates a `strafe-server` service that restarts on failure, and opens the port in ufw. Logs: `journalctl -u strafe-server -f`.
 
@@ -103,6 +115,7 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | R | reload |
 | Tab | scoreboard |
 | M | switch team |
+| Y / U | chat / team chat |
 | Esc | menu: resume, team, settings, disconnect |
 | F11 | fullscreen |
 
@@ -188,7 +201,17 @@ Movement is a faithful port of the Quake/Source `pmove` model, using CS:GO's val
 | Lightning Gun | continuous beam, 160 damage/s | – | short range (32 m), no spread |
 | Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
 
-Explosions knock everyone around, including you, so splash weapons are movement tools too. Arena weapons don't reload: they hold all their ammo. Everyone spawns with every weapon.
+Explosions knock everyone around, including you, so splash weapons are movement tools too. Arena weapons don't reload: they hold all their ammo.
+
+### Pickups
+
+You spawn with the knife, Deagle, AK-47 and translocator. The power weapons lie around the map, Quake style:
+- rockets on mid, the shock rifle on top of the rune tower, the AWP in the sniper nest, the lightning gun on the catwalk, and grenades by the surf ramp.
+- health packs (+25) are spread around, and **mega health** (+100, up to 200, slowly wears off) sits on the surf start platform.
+
+Picking up a weapon you don't have switches to it, and picking it up again refills its ammo. Weapons come back after 15 s, health after 20 s and mega after 45 s. Place items in your own maps with `item rocket|grenade|shock|lightning|awp|health|mega x y z`. Servers can set `loadout all` to give everyone every weapon instead.
+
+Your own rockets, grenades, shock balls and translocator discs appear the instant you fire, and translocator teleports happen instantly on your screen. The server fast-forwards your projectiles by your ping so the two match up.
 
 **Wallbangs**: bullets go through walls up to the gun's penetration depth, losing damage the thicker the wall. The map has thin wooden panels around mid for this. Entry and exit holes appear on both sides.
 
@@ -259,6 +282,7 @@ src/
 │   ├── movement.rs    Source-style pmove
 │   ├── weapons.rs     weapon table, spread, recoil, reload/scope state machine
 │   ├── ballistics.rs  bullet paths and wall penetration
+│   ├── projectile.rs  projectile physics and translocator landing (shared for prediction)
 │   ├── player.rs      UserCmd, PlayerState, simulate(), hitboxes
 │   ├── rules.rs       teams, game modes, round phases
 │   ├── protocol.rs    network messages, trick flags
@@ -266,6 +290,7 @@ src/
 ├── server/
 │   ├── mod.rs         simulation, game modes, lag-compensated hits, scoring, admin console
 │   ├── config.rs      server.cfg settings
+│   ├── plugins.rs     Lua plugin runtime and API
 │   ├── bots.rs        bot AI
 │   └── tests.rs
 └── client/

@@ -13,6 +13,7 @@ WORKDIR /opt/strafe
 COPY target/release/strafe /opt/strafe/strafe
 COPY deploy/server.cfg /opt/strafe/server.cfg
 COPY maps /opt/strafe/maps
+COPY plugins /opt/strafe/plugins
 USER strafe
 EXPOSE 27015/udp
 ENTRYPOINT ["/opt/strafe/strafe", "--server", "--config", "/opt/strafe/server.cfg"]
