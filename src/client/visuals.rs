@@ -363,6 +363,7 @@ pub struct Visuals {
     impacts: std::collections::VecDeque<Entity>,
     rng: u32,
     projectiles: HashMap<u16, (Entity, ProjectileKind)>,
+    displays: HashMap<u32, (Entity, Option<Entity>)>,
 }
 
 impl Visuals {
@@ -415,6 +416,7 @@ impl Visuals {
             impacts: Default::default(),
             rng: 0x2545_F491,
             projectiles: HashMap::new(),
+            displays: HashMap::new(),
         }
     }
 
@@ -898,6 +900,33 @@ impl Visuals {
                     life,
                     EffectKind::Puff { age: 0.0, life, from: 0.08, to: 0.3, vel: Vec3::Y * 0.3 },
                 );
+            }
+        }
+    }
+
+    /// Show a weapon model (with its magazine) at a transform; `slot` keys the
+    /// display so it can be moved each frame (weapon racks, pickups, showcase).
+    pub fn display_weapon(&mut self, ctx: &mut Context, slot: u32, kind: WeaponKind, at: Transform, visible: bool) {
+        let w = &self.weapons[&kind];
+        let (body, mag, mag_pos) = (w.body, w.mag, w.model.mag_pos);
+        let gun = self.mats.gun;
+        let (e, m) = *self.displays.entry(slot).or_insert_with(|| {
+            let e = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(body, gun)));
+            let m = ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(body, gun)));
+            (e, Some(m))
+        });
+        if let Ok((t, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(e) {
+            *t = at;
+            r.mesh = body;
+            r.visible = visible;
+        }
+        if let Some(m) = m {
+            if let Ok((t, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(m) {
+                *t = Transform::from_translation(at.translation + at.rotation * (mag_pos * at.scale)).with_rotation(at.rotation).with_scale(at.scale);
+                r.visible = visible && mag.is_some();
+                if let Some(h) = mag {
+                    r.mesh = h;
+                }
             }
         }
     }

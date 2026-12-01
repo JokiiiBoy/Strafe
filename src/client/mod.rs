@@ -1196,7 +1196,15 @@ impl ClientGame {
                 v.update_player(ctx, id, *outfit, pose, dt);
             }
         }
+        // Weapon rack: every gun, slowly turning, in front of the lineup.
+        for (k, w) in WeaponKind::ALL.into_iter().enumerate() {
+            let at = Transform::from_xyz(k as f32 * 1.1 - 4.4, 1.3, -4.5)
+                .with_rotation(Quat::from_rotation_y(t * 0.5 + k as f32) * Quat::from_rotation_x(0.15))
+                .with_uniform_scale(1.4);
+            v.display_weapon(ctx, k as u32, w, at, true);
+        }
         let target = match focus {
+            Some(8) => Vec3::new(0.0, 1.3, -4.5),
             Some(col) => Vec3::new(col as f32 * 1.6 - 4.8, 0.9, -2.0),
             None => Vec3::new(0.0, 0.9, 0.0),
         };
@@ -1219,7 +1227,7 @@ impl ClientGame {
             size.y - 28.0 * s,
             10.0 * s,
             [0.8, 0.8, 0.8, 1.0],
-            "arrows: orbit / zoom    1-7: focus a pose    0: overview",
+            "arrows: orbit / zoom    1-7: focus a pose    8: weapons    0: overview",
         );
         v.update_effects(ctx, None, dt);
     }
@@ -1330,6 +1338,9 @@ impl Game for ClientGame {
                 }
                 if i.key_pressed(KeyCode::Digit0) {
                     *focus = None;
+                }
+                if i.key_pressed(KeyCode::Digit8) {
+                    *focus = Some(8);
                 }
                 let (t, orbit, dist, focus) = (*t, *orbit, *dist, *focus);
                 self.update_showcase(ctx, t, orbit, dist, focus, dt);
