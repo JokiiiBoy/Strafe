@@ -17,6 +17,7 @@ pub struct Seen {
     pub pos: Vec3,
     pub ducked: bool,
     pub alive: bool,
+    pub team: crate::shared::rules::Team,
 }
 
 pub struct Bot {
@@ -93,11 +94,19 @@ impl Bot {
 
     fn new_target(&mut self, map: &Map) {
         let i = (self.rand() * map.spawns.len() as f32) as usize % map.spawns.len();
-        self.target = map.spawns[i].0;
+        self.target = map.spawns[i].pos;
         self.target_time = 0.0;
     }
 
-    pub fn think(&mut self, my_id: u8, me: &PlayerState, players: &[Seen], map: &Map, cfg: &MoveConfig) -> UserCmd {
+    pub fn think(
+        &mut self,
+        my_id: u8,
+        my_team: crate::shared::rules::Team,
+        me: &PlayerState,
+        players: &[Seen],
+        map: &Map,
+        cfg: &MoveConfig,
+    ) -> UserCmd {
         self.seq += 1;
         let mut cmd = UserCmd { seq: self.seq, yaw: self.yaw, pitch: self.pitch, ..Default::default() };
         if !me.alive {
@@ -116,7 +125,8 @@ impl Bot {
 
         // Find the closest visible enemy.
         let mut best: Option<(f32, u8, Vec3)> = None;
-        for p in players.iter().filter(|p| p.alive && p.id != my_id) {
+        let enemy = |p: &&Seen| my_team == crate::shared::rules::Team::None || p.team != my_team;
+        for p in players.iter().filter(|p| p.alive && p.id != my_id).filter(enemy) {
             let aim = p.pos + Vec3::Y * if p.ducked { CROUCH_EYE - 0.35 } else { STAND_EYE - 0.4 };
             let d = aim.distance(eye);
             if d > 70.0 || best.is_some_and(|b| b.0 < d) {

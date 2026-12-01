@@ -2,7 +2,6 @@
 //! first-person weapon, and short-lived effects.
 
 use crate::shared::map::Map;
-use crate::shared::movement::{CROUCH_HEIGHT, STAND_HEIGHT};
 use crate::shared::player::hitboxes;
 use crate::shared::weapons::WeaponKind;
 use rust_engine::prelude::*;
@@ -11,17 +10,83 @@ use std::collections::HashMap;
 pub struct Meshes {
     pub cube: MeshHandle,
     pub sphere: MeshHandle,
-    pub cylinder: MeshHandle,
 }
 
 /// Marks entities belonging to the loaded map.
 pub struct MapTag;
 
-pub struct PlayerParts {
-    pub body: Entity,
-    pub head: Entity,
-    pub visor: Entity,
-    pub gun: Entity,
+/// Body parts of a remote player's model.
+const PARTS: usize = 8;
+/// Index of the gun in [`layout`]'s part order.
+const GUN: usize = 7;
+
+pub struct PlayerModel {
+    parts: [Entity; PARTS],
+    walk_phase: f32,
+    /// Seconds since death (None while alive).
+    dead_for: Option<f32>,
+    death_pos: Vec3,
+    death_yaw: f32,
+    color: [f32; 3],
+}
+
+/// What a remote player is doing this frame.
+#[derive(Clone, Copy)]
+pub struct PlayerPose {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub ducked: bool,
+    pub on_ground: bool,
+    pub alive: bool,
+    pub weapon: WeaponKind,
+    pub visible: bool,
+}
+
+fn gun_size(w: WeaponKind) -> Vec3 {
+    match w {
+        WeaponKind::Rifle => Vec3::new(0.07, 0.1, 0.72),
+        WeaponKind::Sniper => Vec3::new(0.07, 0.1, 0.98),
+        WeaponKind::Pistol => Vec3::new(0.05, 0.09, 0.26),
+        WeaponKind::Knife => Vec3::new(0.02, 0.04, 0.26),
+    }
+}
+
+/// Model-space layout for a pose: (pivot, rotation, offset from pivot, size) per part.
+fn layout(p: &PlayerPose, walk_phase: f32) -> [(Vec3, Quat, Vec3, Vec3); PARTS] {
+    let hip = if p.ducked { 0.62 } else { 0.92 };
+    let torso_h = if p.ducked { 0.45 } else { 0.6 };
+    let lean = if p.ducked { -0.25 } else { 0.0 };
+    let top = hip + torso_h;
+    let hb = hitboxes(Vec3::ZERO, p.ducked);
+    let speed = Vec2::new(p.vel.x, p.vel.z).length();
+    let (swing_l, swing_r) = if !p.on_ground {
+        (0.45, -0.25)
+    } else {
+        let amp = (speed / 6.35).min(1.0) * 0.65;
+        (walk_phase.sin() * amp, -walk_phase.sin() * amp)
+    };
+    let crouch_leg = if p.ducked { -0.5 } else { 0.0 };
+    let aim = std::f32::consts::FRAC_PI_2 + p.pitch;
+    let shoulder_y = top - 0.08;
+    let gs = gun_size(p.weapon);
+    // Order: torso, head, visor, left leg, right leg, left arm, right arm, gun.
+    [
+        (Vec3::new(0.0, hip, 0.0), Quat::from_rotation_x(lean), Vec3::new(0.0, torso_h * 0.5, 0.0), Vec3::new(0.46, torso_h, 0.26)),
+        (hb.head_center, Quat::from_rotation_x(p.pitch * 0.4), Vec3::ZERO, Vec3::splat(0.27)),
+        (hb.head_center, Quat::from_rotation_x(p.pitch * 0.4), Vec3::new(0.0, 0.02, -0.14), Vec3::new(0.22, 0.07, 0.03)),
+        (Vec3::new(-0.12, hip, 0.0), Quat::from_rotation_x(swing_l + crouch_leg), Vec3::new(0.0, -hip * 0.5, 0.0), Vec3::new(0.17, hip, 0.2)),
+        (Vec3::new(0.12, hip, 0.0), Quat::from_rotation_x(swing_r + crouch_leg), Vec3::new(0.0, -hip * 0.5, 0.0), Vec3::new(0.17, hip, 0.2)),
+        (
+            Vec3::new(-0.27, shoulder_y, 0.0),
+            Quat::from_rotation_y(-0.55) * Quat::from_rotation_x(aim),
+            Vec3::new(0.0, -0.27, 0.0),
+            Vec3::new(0.11, 0.54, 0.11),
+        ),
+        (Vec3::new(0.27, shoulder_y, 0.0), Quat::from_rotation_y(0.15) * Quat::from_rotation_x(aim), Vec3::new(0.0, -0.25, 0.0), Vec3::new(0.11, 0.5, 0.11)),
+        (Vec3::new(0.12, shoulder_y - 0.06, 0.0), Quat::from_rotation_x(p.pitch), Vec3::new(0.0, 0.0, -gs.z * 0.5 - 0.22), gs),
+    ]
 }
 
 struct Effect {
@@ -60,7 +125,7 @@ pub fn player_color(id: u8) -> [f32; 3] {
 
 pub struct Visuals {
     pub meshes: Meshes,
-    players: HashMap<u8, PlayerParts>,
+    players: HashMap<u8, PlayerModel>,
     viewmodel: Vec<VmPart>,
     effects: Vec<Effect>,
     impacts: std::collections::VecDeque<Entity>,
@@ -133,7 +198,6 @@ impl Visuals {
         let meshes = Meshes {
             cube: ctx.renderer.add_mesh(&Mesh::cube()),
             sphere: ctx.renderer.add_mesh(&Mesh::sphere(20, 12)),
-            cylinder: ctx.renderer.add_mesh(&Mesh::cylinder(16)),
         };
         let mut viewmodel = Vec::new();
         for (weapon, offset, scale, material, rot) in vm_parts() {
@@ -180,75 +244,96 @@ impl Visuals {
         ctx.lighting.sun_intensity = 3.2;
     }
 
-    fn parts_for(&mut self, ctx: &mut Context, id: u8) -> &PlayerParts {
-        let m = &self.meshes;
-        self.players.entry(id).or_insert_with(|| {
-            let c = player_color(id);
-            let body_mat = Material::color(c[0], c[1], c[2]).with_roughness(0.55);
-            let head_mat = Material::color(0.85, 0.72, 0.6).with_roughness(0.6);
-            PlayerParts {
-                body: ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(m.cylinder, body_mat))),
-                head: ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(m.sphere, head_mat))),
-                visor: ctx.world.spawn((
-                    Transform::IDENTITY,
-                    MeshRenderer::new(m.cube, Material::color(0.05, 0.05, 0.08).with_roughness(0.1).with_metallic(0.8)),
-                )),
-                gun: ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(m.cube, Material::color(0.1, 0.1, 0.1)))),
+    fn model_for(&mut self, ctx: &mut Context, id: u8, color: [f32; 3]) -> &mut PlayerModel {
+        if self.players.get(&id).is_some_and(|m| m.color != color) {
+            let m = self.players.remove(&id).unwrap();
+            for e in m.parts {
+                let _ = ctx.world.despawn(e);
             }
+        }
+        let cube = self.meshes.cube;
+        self.players.entry(id).or_insert_with(|| {
+            let shirt = Material::color(color[0], color[1], color[2]).with_roughness(0.6);
+            let sleeves = Material::color(color[0] * 0.8, color[1] * 0.8, color[2] * 0.8).with_roughness(0.6);
+            let pants = Material::color(0.16, 0.17, 0.2).with_roughness(0.8);
+            let skin = Material::color(0.86, 0.72, 0.6).with_roughness(0.7);
+            let visor = Material::color(0.05, 0.05, 0.08).with_roughness(0.1).with_metallic(0.8);
+            let gun = Material::color(0.1, 0.1, 0.11).with_roughness(0.4).with_metallic(0.5);
+            let mats = [shirt, skin, visor, pants, pants, sleeves, sleeves, gun];
+            let parts = mats.map(|m| ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(cube, m))));
+            PlayerModel { parts, walk_phase: 0.0, dead_for: None, death_pos: Vec3::ZERO, death_yaw: 0.0, color }
         })
     }
 
-    /// Place a remote player's model.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_player(&mut self, ctx: &mut Context, id: u8, pos: Vec3, yaw: f32, pitch: f32, ducked: bool, visible: bool) {
-        let parts = self.parts_for(ctx, id);
-        let (body, head, visor, gun) = (parts.body, parts.head, parts.visor, parts.gun);
-        let hb = hitboxes(pos, ducked);
-        let body_h = hb.body_max.y - pos.y;
-        let facing = Quat::from_rotation_y(-yaw);
-        let aim = view_rotation(yaw, pitch);
-        let set = |ctx: &mut Context, e: Entity, t: Transform| {
-            if let Ok((tr, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(e) {
+    /// Animate and place a remote player's model.
+    pub fn update_player(&mut self, ctx: &mut Context, id: u8, color: [f32; 3], pose: PlayerPose, dt: f32) {
+        let model = self.model_for(ctx, id, color);
+        let speed = Vec2::new(pose.vel.x, pose.vel.z).length();
+        if pose.on_ground {
+            model.walk_phase += speed * dt * 2.2;
+        }
+        // Death: fall over backwards where they died, then disappear.
+        let (pos, yaw, tilt, visible) = if pose.alive {
+            model.dead_for = None;
+            (pose.pos, pose.yaw, 0.0, pose.visible)
+        } else {
+            let t = match model.dead_for {
+                Some(t) => t + dt,
+                None => {
+                    model.death_pos = pose.pos;
+                    model.death_yaw = pose.yaw;
+                    0.0
+                }
+            };
+            model.dead_for = Some(t);
+            let fall = (t / 0.35).min(1.0);
+            (model.death_pos, model.death_yaw, fall * fall * std::f32::consts::FRAC_PI_2, pose.visible && t < 3.0)
+        };
+        let root_rot = Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(tilt);
+        let parts = model.parts;
+        for (i, (pivot, rot, off, size)) in layout(&pose, model.walk_phase).into_iter().enumerate() {
+            let local_pos = pivot + rot * off;
+            let t = Transform::from_translation(pos + root_rot * local_pos).with_rotation(root_rot * rot).with_scale(size);
+            if let Ok((tr, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(parts[i]) {
                 *tr = t;
                 r.visible = visible;
             }
-        };
-        set(ctx, body, Transform::from_translation(pos + Vec3::Y * body_h * 0.5).with_scale(Vec3::new(0.6, body_h, 0.6)).with_rotation(facing));
-        set(ctx, head, Transform::from_translation(hb.head_center).with_uniform_scale(0.3));
-        set(
-            ctx,
-            visor,
-            Transform::from_translation(hb.head_center + aim * Vec3::new(0.0, 0.02, -0.12))
-                .with_rotation(aim)
-                .with_scale(Vec3::new(0.22, 0.08, 0.1)),
-        );
-        let chest = pos + Vec3::Y * (body_h * 0.75);
-        set(
-            ctx,
-            gun,
-            Transform::from_translation(chest + aim * Vec3::new(0.22, 0.0, -0.35))
-                .with_rotation(aim)
-                .with_scale(Vec3::new(0.07, 0.1, 0.65)),
-        );
-        let _ = (STAND_HEIGHT, CROUCH_HEIGHT);
+        }
     }
 
     pub fn remove_missing_players(&mut self, ctx: &mut Context, present: &[u8]) {
         let gone: Vec<u8> = self.players.keys().copied().filter(|id| !present.contains(id)).collect();
         for id in gone {
-            if let Some(p) = self.players.remove(&id) {
-                for e in [p.body, p.head, p.visor, p.gun] {
+            if let Some(m) = self.players.remove(&id) {
+                for e in m.parts {
                     let _ = ctx.world.despawn(e);
                 }
             }
         }
     }
 
-    /// Gun position on a remote player (for tracers and muzzle flashes).
-    pub fn remote_muzzle(pos: Vec3, yaw: f32, pitch: f32, ducked: bool) -> Vec3 {
-        let hb = hitboxes(pos, ducked);
-        let chest = pos + Vec3::Y * ((hb.body_max.y - pos.y) * 0.75);
-        chest + view_rotation(yaw, pitch) * Vec3::new(0.22, 0.0, -0.7)
+    /// Remove all player models and effects (on disconnect).
+    pub fn clear(&mut self, ctx: &mut Context) {
+        self.remove_missing_players(ctx, &[]);
+        for e in self.effects.drain(..) {
+            let _ = ctx.world.despawn(e.entity);
+        }
+        for e in self.impacts.drain(..) {
+            let _ = ctx.world.despawn(e);
+        }
+        for part in &self.viewmodel {
+            if let Ok(r) = ctx.world.query_one_mut::<&mut MeshRenderer>(part.entity) {
+                r.visible = false;
+            }
+        }
+    }
+
+    /// Gun muzzle of a remote player's model (for tracers and muzzle flashes).
+    pub fn remote_muzzle(pose: &PlayerPose) -> Vec3 {
+        let l = layout(pose, 0.0);
+        let (pivot, rot, off, size) = l[GUN];
+        let tip = pivot + rot * (off + Vec3::new(0.0, 0.0, -size.z * 0.5));
+        pose.pos + Quat::from_rotation_y(-pose.yaw) * tip
     }
 
     pub fn update_viewmodel(&mut self, ctx: &mut Context, eye: Vec3, rot: Quat, weapon: WeaponKind, visible: bool, a: &VmAnim) {

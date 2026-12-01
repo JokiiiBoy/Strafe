@@ -1,0 +1,246 @@
+use super::*;
+use crate::shared::movement::MoveConfig;
+use crate::shared::player::buttons;
+
+fn quiet_server(cfg: ServerConfig) -> Server {
+    Server::new(cfg, false).unwrap()
+}
+
+#[test]
+fn bots_fight_and_score_kills() {
+    let mut server = quiet_server(ServerConfig { bots: 6, bot_skill: 0.8, ..Default::default() });
+    for _ in 0..TICK_RATE * 90 {
+        server.tick();
+    }
+    let kills = server.total_kills();
+    assert!(kills >= 3, "only {kills} kills in 90 s");
+    for p in &server.players {
+        assert!(p.state.mv.pos.y > -1.0, "{} at {:?}", p.name, p.state.mv.pos);
+    }
+}
+
+#[test]
+fn team_rounds_are_played_and_won() {
+    let cfg = ServerConfig { bots: 6, bot_skill: 0.9, mode: GameMode::Rounds, freeze_time: 1.0, rounds_to_win: 30, ..Default::default() };
+    let mut server = quiet_server(cfg);
+    assert_eq!(server.team_count(Team::Red), 3);
+    assert_eq!(server.team_count(Team::Blue), 3);
+    let mut saw_freeze = false;
+    for _ in 0..TICK_RATE * 240 {
+        server.tick();
+        if server.frozen() {
+            saw_freeze = true;
+            // Nobody moves during freeze time.
+            assert!(server.players.iter().all(|p| p.state.mv.horizontal_speed() < 0.01));
+        }
+    }
+    let decided = server.round.wins[0] + server.round.wins[1];
+    assert!(saw_freeze);
+    assert!(server.round.number >= 3, "only {} rounds", server.round.number);
+    assert!(decided >= 2, "only {decided} rounds decided");
+    // No team kills (friendly fire is off): every kill victim was an enemy, so
+    // team scores add up to total kills.
+    assert_eq!(server.team_scores[0] + server.team_scores[1], server.total_kills() as i32);
+}
+
+#[test]
+fn team_deathmatch_counts_team_kills() {
+    let cfg = ServerConfig { bots: 4, bot_skill: 0.9, mode: GameMode::TeamDeathmatch, ..Default::default() };
+    let mut server = quiet_server(cfg);
+    for _ in 0..TICK_RATE * 60 {
+        server.tick();
+    }
+    assert!(server.team_scores[0] + server.team_scores[1] > 0);
+}
+
+/// Put two players on either side of the thin wallbang panel and fire an AWP through it.
+#[test]
+fn awp_wallbang_kills_through_thin_panel() {
+    let mut server = quiet_server(ServerConfig::default());
+    server.set_bot_count(2);
+    for p in server.players.iter_mut() {
+        p.protected = 0.0;
+        p.bot = None; // freeze them in place
+    }
+    // Panel: box -12 0 -7 .. -11.8 2.6 -1
+    server.players[0].state.mv.pos = Vec3::new(-16.0, 0.0, -4.0);
+    server.players[1].state.mv.pos = Vec3::new(-8.0, 0.0, -4.0);
+    let eye = server.players[0].state.mv.eye();
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let shot = Shot { weapon: WeaponKind::Sniper, origin: eye, dir: (target - eye).normalize(), scoped: true };
+    server.fire(0, shot, server.tick as f32);
+    assert!(!server.players[1].state.alive, "victim survived with {} hp", server.players[1].state.health);
+    let wallbang = server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::WALLBANG != 0));
+    assert!(wallbang, "kill wasn't flagged as a wallbang");
+
+    // The AK can't kill through the panel with a body shot (but does damage).
+    server.players[1].state = PlayerState { alive: true, health: 100, mv: MoveState { pos: Vec3::new(-8.0, 0.0, -4.0), ..Default::default() }, ..Default::default() };
+    let shot = Shot { weapon: WeaponKind::Rifle, ..shot };
+    server.fire(0, shot, server.tick as f32);
+    let hp = server.players[1].state.health;
+    assert!(hp < 100 && hp > 60, "AK through panel left {hp} hp");
+}
+
+#[test]
+fn no_friendly_fire_in_team_modes() {
+    let mut server = quiet_server(ServerConfig { mode: GameMode::TeamDeathmatch, ..Default::default() });
+    server.set_bot_count(2);
+    let team = server.players[0].team;
+    server.players[1].team = team;
+    for p in server.players.iter_mut() {
+        p.protected = 0.0;
+        p.bot = None;
+    }
+    server.players[0].state.mv.pos = Vec3::new(20.0, 0.0, 20.0);
+    server.players[1].state.mv.pos = Vec3::new(24.0, 0.0, 20.0);
+    let eye = server.players[0].state.mv.eye();
+    let dir = (server.players[1].state.mv.pos + Vec3::Y - eye).normalize();
+    server.fire(0, Shot { weapon: WeaponKind::Sniper, origin: eye, dir, scoped: true }, server.tick as f32);
+    assert_eq!(server.players[1].state.health, 100);
+}
+
+#[test]
+fn admin_commands() {
+    let mut server = quiet_server(ServerConfig::default());
+    assert!(server.command("bots 3").contains('3'));
+    assert_eq!(server.players.len(), 3);
+    assert!(server.command("status").contains("Fragbot"));
+    assert!(server.command("mode rounds").contains("Rounds"));
+    assert_eq!(server.cfg.mode, GameMode::Rounds);
+    assert!(server.players.iter().all(|p| p.team != Team::None));
+    assert!(server.command("kick Fragbot").contains("kicked"));
+    assert_eq!(server.players.len(), 2);
+    assert!(server.command("set airaccel 12").contains("12"));
+    assert_eq!(server.cfg.move_cfg.air_accelerate, 12.0);
+    assert!(server.command("map default").contains("Velocity"));
+    assert!(server.command("bogus").contains("unknown"));
+    server.command("quit");
+    assert!(server.quit);
+}
+
+fn pump(server: &mut Server, sock: &mut NetSocket) -> Vec<ServerMsg> {
+    server.tick();
+    std::thread::sleep(Duration::from_millis(1));
+    let mut out = Vec::new();
+    while let Some((_, m)) = sock.recv::<ServerMsg>() {
+        out.push(m);
+    }
+    out
+}
+
+fn local_server(cfg: ServerConfig) -> (Server, SocketAddr, NetSocket) {
+    let server = Server::new(ServerConfig { port: 0, ..cfg }, true).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
+    let sock = NetSocket::bind("127.0.0.1:0", PROTOCOL_ID).unwrap();
+    (server, addr, sock)
+}
+
+#[test]
+fn browser_query_and_password() {
+    let cfg = ServerConfig { name: "Test Server".into(), password: "hunter2".into(), bots: 2, ..Default::default() };
+    let (mut server, addr, mut sock) = local_server(cfg);
+    sock.send(addr, &ClientMsg::Query { nonce: 77 }).unwrap();
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "x".into(), password: "wrong".into() }).unwrap();
+    let mut info = None;
+    let mut rejected = None;
+    for _ in 0..20 {
+        for m in pump(&mut server, &mut sock) {
+            match m {
+                ServerMsg::Info(i) => info = Some(i),
+                ServerMsg::Reject { reason } => rejected = Some(reason),
+                _ => {}
+            }
+        }
+    }
+    let info = info.expect("no info reply");
+    assert_eq!((info.nonce, info.name.as_str(), info.bots, info.players, info.password), (77, "Test Server", 2, 0, true));
+    assert_eq!(rejected.as_deref(), Some("wrong password"));
+    assert_eq!(server.humans(), 0);
+}
+
+/// A fake client talks to a real server over localhost UDP and checks that
+/// its own prediction matches the server bit-for-bit.
+#[test]
+fn networked_prediction_matches_server() {
+    let (mut server, addr, mut sock) = local_server(ServerConfig { bots: 2, ..Default::default() });
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "tester".into(), password: String::new() }).unwrap();
+
+    let mut my_id = 0;
+    let mut map = None;
+    for _ in 0..50 {
+        for m in pump(&mut server, &mut sock) {
+            if let ServerMsg::Welcome { id, map: src, .. } = m {
+                my_id = id;
+                map = Some(Map::parse(&src).unwrap());
+            }
+        }
+        if map.is_some() {
+            break;
+        }
+    }
+    let map = map.expect("no welcome");
+    assert_eq!(server.player_count(), 3);
+
+    let mut state = None;
+    for _ in 0..50 {
+        for m in pump(&mut server, &mut sock) {
+            if let ServerMsg::Snapshot(s) = m {
+                state = s.you.map(|y| y.state);
+            }
+        }
+        if state.is_some() {
+            break;
+        }
+    }
+    let mut predicted = state.expect("no snapshot");
+    let move_cfg = MoveConfig::default();
+    let mut cmds = Vec::new();
+    for seq in 1..=200u32 {
+        let mut b = 0;
+        if seq % 40 < 20 {
+            b |= buttons::JUMP;
+        }
+        if seq % 30 == 0 {
+            b |= buttons::ATTACK;
+        }
+        let cmd = UserCmd {
+            seq,
+            forward: 1,
+            side: if seq % 50 < 25 { 1 } else { -1 },
+            yaw: predicted.yaw + seq as f32 * 0.01,
+            buttons: b,
+            ..Default::default()
+        };
+        simulate(my_id, &mut predicted, &cmd, &move_cfg, &map.world, TICK_DT);
+        cmds.push(cmd);
+        let recent: Vec<UserCmd> = cmds.iter().rev().take(4).rev().copied().collect();
+        sock.send(addr, &ClientMsg::Input { cmds: recent, ack_event: 0, client_time: 0.0, rtt_ms: 0 }).unwrap();
+        let _ = pump(&mut server, &mut sock);
+    }
+    let mut last = None;
+    for _ in 0..20 {
+        for m in pump(&mut server, &mut sock) {
+            if let ServerMsg::Snapshot(s) = m {
+                last = s.you;
+            }
+        }
+    }
+    let own = last.unwrap();
+    assert_eq!(own.last_cmd, 200);
+    if own.state.alive {
+        assert_eq!(own.state.mv, predicted.mv, "prediction diverged from server");
+        assert_eq!(own.state.weapon.mags, predicted.weapon.mags);
+        assert!(predicted.mv.pos.distance(state.unwrap().mv.pos) > 1.0, "didn't move");
+    }
+}
+
+#[test]
+fn rewind_interpolates_history() {
+    let mut server = quiet_server(ServerConfig { bots: 1, ..Default::default() });
+    server.history.clear();
+    server.history.push_back((10, vec![(1, Vec3::ZERO, false, true)]));
+    server.history.push_back((11, vec![(1, Vec3::new(1.0, 0.0, 0.0), false, true)]));
+    server.tick = 11;
+    let r = server.rewind(10.25);
+    assert!((r[0].1.x - 0.25).abs() < 1e-5);
+}

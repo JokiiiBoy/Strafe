@@ -1,0 +1,25 @@
+# systemd unit for a STRAFE dedicated server.
+# Installed by deploy/install-server.sh. Manage with:
+#   sudo systemctl status strafe-server
+#   sudo journalctl -u strafe-server -f
+[Unit]
+Description=STRAFE dedicated game server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=strafe
+WorkingDirectory=/opt/strafe
+ExecStart=/opt/strafe/strafe --server --config /opt/strafe/server.cfg
+Restart=on-failure
+RestartSec=3
+# The console reads stdin; under systemd there is none, which is fine.
+StandardInput=null
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/strafe
+
+[Install]
+WantedBy=multi-user.target

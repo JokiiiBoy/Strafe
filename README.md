@@ -1,8 +1,10 @@
 # STRAFE
 
-A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf, crouch-jumps) and **CS-style gunplay**, built for trickshots. It runs on [`rust_engine`](../../README.md).
+A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf, crouch-jumps), **CS-style gunplay** and **trickshot scoring**. Play deathmatch, team deathmatch or team elimination rounds against friends or bots, on your own servers.
 
-![Gameplay](docs/gameplay.png)
+Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), a separate repository pulled in as a git dependency.
+
+![Team rounds](docs/rounds.png)
 
 ## Quick start (Linux)
 
@@ -10,14 +12,78 @@ A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf
 # one-time: system packages (Debian/Ubuntu names)
 sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-x11-0 mesa-vulkan-drivers
 
-# clone and run
-cargo run --release                         # host a game with 5 bots and play
-cargo run --release -- --connect 192.168.1.20   # join a friend
-cargo run --release -- --server --bots 4        # dedicated server (no window)
-cargo run --release -- --help                   # all options
+git clone git@github.com:JokiiiBoy/Strafe.git && cd Strafe
+cargo run --release
 ```
 
-Hosting opens UDP port **27015**. Friends on your LAN join with `--connect <your-ip>`. Over the internet, forward UDP 27015 on your router or run a dedicated server on a VPS.
+Rust-Engine is private, so cargo fetches it with your own git credentials (`.cargo/config.toml` enables `git-fetch-with-cli`). If `git clone https://github.com/JokiiiBoy/Rust-Engine` works for you, the build will too.
+
+The game opens to the **main menu**:
+
+- **Host game**: pick a mode, number of bots and skill, a server name and an optional password. Friends on your network see it in their server browser. Others join with your IP.
+- **Find servers**: lists servers on your LAN automatically, plus servers you've joined before, with ping. Or type an address under *Direct connect*.
+- **Settings**: name, sensitivity (CS scale), FOV, volume. Saved to `~/.config/strafe/settings.cfg`.
+
+![Main menu](docs/menu.png) ![Server browser](docs/browser.png)
+
+Shortcuts that skip the menu:
+
+```bash
+cargo run --release -- --host --mode rounds --bots 7     # host and play
+cargo run --release -- --connect 192.168.1.20            # join
+cargo run --release -- --help                            # everything else
+```
+
+## Hosting your own server
+
+Anyone can run a server. There are two ways:
+
+**1. From the game.** Main menu → *Host game*. Your game runs the server, so it stops when you leave.
+
+**2. A dedicated server.** No window, runs 24/7 on a home PC or a cheap VPS:
+
+```bash
+# build without audio (servers don't need ALSA or a GPU)
+cargo build --release --no-default-features
+./target/release/strafe --server --config deploy/server.cfg
+```
+
+Edit [`deploy/server.cfg`](deploy/server.cfg) to set the server name, password, max players, mode, map, bots, time and round limits, and movement settings. Any of them can also be passed as flags (`--hostname`, `--password`, `--mode`, `--maxplayers`, ...).
+
+The dedicated server has an **admin console**. Type into the terminal:
+
+| Command | |
+|---|---|
+| `status` | list players with team, score and ping |
+| `say <message>` | message everyone |
+| `kick <name or #id>` | |
+| `bots <n>` | add or remove bots (bots also leave automatically to make room for players) |
+| `mode ffa\|tdm\|rounds` | switch game mode live |
+| `map <file>` / `map default` | change map live (clients download it automatically) |
+| `restart` | restart the match |
+| `password [pw]` | set or clear the password |
+| `set <key> <value>` | change any server.cfg setting live (e.g. `set airaccel 12`) |
+| `quit` | |
+
+**Run it as a service** (Linux with systemd): `./deploy/install-server.sh` builds it, installs to `/opt/strafe`, creates a `strafe-server` service that restarts on failure, and opens the port in ufw. Logs: `journalctl -u strafe-server -f`.
+
+**Docker:** see [`deploy/Dockerfile`](deploy/Dockerfile) (build the binary first, then `docker run -p 27015:27015/udp ...`).
+
+**Letting people join over the internet:** the server uses **UDP port 27015**.
+
+- On a VPS: open that port in its firewall.
+- At home: forward UDP 27015 on your router to the server PC, then give friends your public IP.
+- LAN players see the server in *Find servers* automatically.
+
+## Game modes
+
+| Mode | Rules |
+|---|---|
+| **Deathmatch** (`ffa`) | everyone for themselves, respawn after 2 s, highest score when the timer runs out wins |
+| **Team Deathmatch** (`tdm`) | Red vs Blue, respawning, first team to the frag limit (default 50) |
+| **Team Rounds** (`rounds`) | Red vs Blue, no respawns within a round. 3 s freeze time at the start, then eliminate the other team. First to 8 round wins takes the match. Dead players spectate teammates |
+
+In team modes friendly fire is off, teammates show nametags, and teams auto-balance. Press **M** (or use the Esc menu) to switch teams.
 
 ## Controls
 
@@ -27,42 +93,43 @@ Hosting opens UDP port **27015**. Friends on your LAN join with `--connect <your
 | Space / **mouse wheel** | jump (hold Space to auto-bhop) |
 | Ctrl / C | crouch (crouch in the air to reach higher ledges) |
 | Shift | walk (silent footsteps) |
-| Left mouse | shoot |
+| Left mouse | shoot (spectating: next player) |
 | Right mouse | scope (AWP: two zoom levels) |
 | 1 / 2 / 3 / 4 | AK-47 / Deagle / Knife / AWP |
 | Q | last weapon |
 | R | reload |
 | Tab | scoreboard |
-| Esc | menu: sensitivity, volume, FOV |
-| F11 / F10 | fullscreen / quit |
-
-Sensitivity uses the CS:GO scale (`--sens 2.0` here feels like `sensitivity 2` in CS).
+| M | switch team |
+| Esc | menu: resume, team, settings, disconnect |
+| F11 | fullscreen |
 
 ## Movement
 
-Movement is a faithful port of the Quake/Source `pmove` model, in meters with CS:GO's values:
+Movement is a faithful port of the Quake/Source `pmove` model, using CS:GO's values (converted to meters):
 
-- **Air strafing**: in the air you can only add ~30 u/s along your wish direction, but turning lets you keep adding. Strafe left while turning left, then right while turning right, and you gain speed.
-- **Bunny hopping**: friction isn't applied on the tick you land and jump, so chained jumps keep (and build) speed. Holding Space auto-hops; turn it off with `--no-autobhop` for a classic timing challenge.
-- **Surfing**: slopes steeper than ~45° aren't ground. Strafe *into* a surf ramp and you slide along it at full speed. The map has a 54° surf ridge with a start platform.
-- **Crouch-jumping** tucks your legs up mid-air (+0.46 m reach). **Stairs and small ledges** are stepped up automatically.
-- The speedometer shows units/second and turns green when a hop gained speed and red when it lost speed.
-- Air acceleration defaults to 100 (bhop-server feel). `--airaccel 12` gives stock CS:GO.
+- **Air strafing**: strafe left while turning left, then right while turning right, to gain speed in the air.
+- **Bunny hopping**: no friction on the tick you land and jump again, so chained hops keep and build speed. Holding Space auto-hops (`autobhop 0` on the server for timing-based hops).
+- **Surfing**: slopes steeper than ~45° aren't ground. Strafe into a surf ramp to slide along it. The default map has a 54° surf ridge with a start platform.
+- **Crouch-jumping** gives +0.46 m of reach, and stairs and small ledges are stepped automatically.
+- The speedometer (units/second) turns green when a hop gained speed.
+- Air acceleration defaults to 100 (bhop-server feel). `airaccel 12` gives stock CS:GO.
 
 ## Guns
 
-| | Damage | Headshot | Notes |
-|---|---|---|---|
-| AK-47 | 36 | ×4 (one-tap) | 600 rpm, learnable spray pattern (pull down, then follow the wobble) |
-| Deagle | 53 | ×4 | semi-auto, punishing while moving |
-| AWP | 115 | ×4 | one-shot body. Unscoped shots are accurate enough for close noscopes. **Bullets go through players** (collaterals) |
-| Knife | 55 | – | fastest movement speed |
+| | Damage | Headshot | Wall penetration | Notes |
+|---|---|---|---|---|
+| AK-47 | 36 | ×4 (one-tap) | 0.8 m | 600 rpm, learnable spray pattern |
+| Deagle | 53 | ×4 | 0.5 m | semi-auto, punishing while moving |
+| AWP | 115 | ×4 | 1.6 m | one-shot body, even through thin walls. Close-range noscopes work. **Bullets go through players** |
+| Knife | 55 | – | – | fastest movement |
 
-Accuracy depends on movement: stand still, crouch, or counter-strafe for precise shots. Jump-shots are inaccurate unless you're good (or lucky). Recoil and spread are deterministic per shot, so the tracers you see locally match what the server hits.
+**Wallbangs**: bullets go through walls up to the gun's penetration depth, losing damage the thicker the wall. The map has thin wooden panels around mid for this. Entry and exit holes appear on both sides.
+
+Accuracy depends on movement: stand still, crouch or counter-strafe for precise shots. Recoil and spread are deterministic per shot, so the tracers you see match what the server hits.
 
 ## Trickshots and scoring
 
-Free-for-all deathmatch, 10-minute matches, 2 s respawn with 1.5 s of spawn protection. A kill is worth 100 points, plus a bonus for every trick:
+A kill is worth 100 points, plus a bonus for every trick (tricks stack):
 
 | Trick | How | Bonus |
 |---|---|---|
@@ -70,57 +137,69 @@ Free-for-all deathmatch, 10-minute matches, 2 s respawn with 1.5 s of spawn prot
 | COLLATERAL | 2+ kills with one AWP bullet | +200 |
 | NOSCOPE | AWP kill without scoping | +150 |
 | AIRBORNE | you're in the air | +100 |
+| WALLBANG | through a wall | +100 |
 | SLICED | knife kill | +100 |
 | QUICKSCOPE | AWP kill within 0.4 s of scoping | +75 |
 | MIDAIR | your victim is in the air | +75 |
-| SPEEDY | you're moving faster than 1.5× run speed | +75 |
+| SPEEDY | moving faster than 1.5× run speed | +75 |
 | HEADSHOT / LONGSHOT (35 m+) | | +50 each |
 
-Tricks stack. A **NOSCOPE + 360 + AIRBORNE + HEADSHOT** kill is worth 650. The scoreboard ranks by score, not kills.
+Winning a round gives the whole team +50.
 
 ## Netcode
 
-- **Server-authoritative** at a 64 tick rate. The client sends inputs (with redundant copies to survive packet loss), never positions.
-- **Client-side prediction**: your movement and weapons run locally with *the same code* the server runs, so input feels instant. When a snapshot arrives the client rewinds to the server's state and replays unacknowledged inputs. A test checks that prediction matches the server exactly over real UDP.
-- **Entity interpolation**: other players are drawn 100 ms in the past, between two snapshots, so they move smoothly.
-- **Lag compensation**: when you shoot, the server rewinds every player's hitbox to what *you* saw (up to 250 ms), so you hit what's on your screen.
-- **Reliable events** (kills, hits, shots) are re-sent until acknowledged.
-- The map is sent to clients when they join, so custom maps just work.
+- **Server-authoritative** at a 64 tick rate. The client sends inputs (redundantly, to survive packet loss), never positions.
+- **Client-side prediction**: your movement and weapons run locally with the same code the server runs. When a snapshot arrives the client replays unacknowledged inputs from the server's state. A test checks that prediction matches the server exactly over real UDP.
+- **Entity interpolation**: other players are drawn 100 ms in the past, so they move smoothly.
+- **Lag compensation**: hits are checked against where players were on *your* screen (up to 250 ms back).
+- **Reliable events** (kills, hits, shots, rounds) are re-sent until acknowledged.
+- Maps are sent to clients on join and on map change, so custom maps need no download step.
+- **Server browser**: LAN servers are found by UDP broadcast. Recent servers are pinged directly.
 
 Test bad connections with `--lag 100 --loss 5`.
 
 ## Making maps
 
-Maps are plain text built from convex brushes: boxes, ramps and surf ridges. See [`maps/arena.map`](maps/arena.map) and the format docs in [`src/shared/map.rs`](src/shared/map.rs):
+Maps are plain text built from convex brushes. See [`maps/arena.map`](maps/arena.map) and the format notes in [`src/shared/map.rs`](src/shared/map.rs):
 
 ```text
 color 0.55 0.35 0.85
 ridge 2 0 26   34 7 36  x        # 54 degree surf ramp
 ramp  22 0 -2.5  28 2.5 2.5 -x   # launch ramp
-spawn 8 0 24 -18
+box   -12 0 -7  -11.8 2.6 -1     # thin panel: wallbang spot
+spawn 8 0 24 -18                 # spawn for any mode
+spawn -20 0 -6 90 red            # team spawns for team modes
 ```
 
-Run with `--map mymap.map`. Everything renders with a world-space grid so distances and speed read clearly.
+Load it with `--map mymap.map`, the `map` server setting, or `map mymap.map` in the server console.
 
 ## Code layout
 
 ```
 src/
-├── main.rs            command line: host / join / dedicated
-├── shared/            deterministic code used by both client and server
-│   ├── movement.rs    Source-style pmove (+ tests: bhop gain, surf, stairs, crouch-jump)
-│   ├── weapons.rs     weapon table, spread, recoil patterns, reload/scope state machine
+├── main.rs            command line: menu / host / join / dedicated
+├── shared/            deterministic code used by client and server
+│   ├── movement.rs    Source-style pmove
+│   ├── weapons.rs     weapon table, spread, recoil, reload/scope state machine
+│   ├── ballistics.rs  bullet paths and wall penetration
 │   ├── player.rs      UserCmd, PlayerState, simulate(), hitboxes
+│   ├── rules.rs       teams, game modes, round phases
 │   ├── protocol.rs    network messages, trick flags
 │   └── map.rs         map parser
 ├── server/
-│   ├── mod.rs         authoritative simulation, lag-compensated hits, scoring, snapshots
-│   └── bots.rs        bot AI
+│   ├── mod.rs         simulation, game modes, lag-compensated hits, scoring, admin console
+│   ├── config.rs      server.cfg settings
+│   ├── bots.rs        bot AI
+│   └── tests.rs
 └── client/
-    ├── mod.rs         input, prediction & reconciliation, interpolation, events
-    ├── visuals.rs     map meshes, player models, first-person weapon, tracers/impacts
-    ├── hud.rs         crosshair, scope, kill feed, scoreboard, speedometer, menu
+    ├── mod.rs         sessions, input, prediction, interpolation, events, pause menu
+    ├── menu.rs        main menu, host screen, server browser
+    ├── widgets.rs     buttons / text fields / steppers
+    ├── settings.rs    saved player settings
+    ├── visuals.rs     map meshes, animated player models, first-person gun, effects
+    ├── hud.rs         crosshair, scope, kill feed, team scores, scoreboard
     └── sounds.rs      synthesized sound effects
+deploy/                server.cfg, systemd service, install script, Dockerfile
 ```
 
-`cargo test` runs the movement, weapon, map, bot-match and networked-prediction tests.
+`cargo test` runs the movement, weapon, ballistics, map, config, bot-match, team-round and networking tests.

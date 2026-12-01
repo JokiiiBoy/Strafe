@@ -1,41 +1,48 @@
-//! The game client: input, prediction, interpolation, rendering and HUD.
+//! The game client: main menu, input, prediction, interpolation, rendering and HUD.
 
 mod hud;
+mod menu;
+mod settings;
 mod sounds;
 mod visuals;
+mod widgets;
 
-use crate::shared::map::Map;
-use crate::shared::movement::MoveConfig;
-use crate::shared::player::{buttons, ray_player, simulate, PlayerState, SimEvents, UserCmd};
-use crate::shared::protocol::{tricks, ClientMsg, GameEvent, NetPlayer, ServerMsg, Snapshot};
+use crate::server::{Server, ServerConfig};
+use crate::shared::ballistics::trace_bullet;
+use crate::shared::map::{Map, DEFAULT_MAP};
+use crate::shared::movement::{MoveConfig, CROUCH_EYE, STAND_EYE};
+use crate::shared::player::{buttons, freeze_cmd, hitboxes, ray_player, simulate, PlayerState, SimEvents, UserCmd};
+use crate::shared::protocol::{tricks, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
+use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::weapons::{current_spread, recoil_offset, WeaponKind};
-use crate::shared::{PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, UNITS_PER_METER};
-use hud::{HudState, HudView, KillFeedEntry, MenuView};
+use crate::shared::{DEFAULT_PORT, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, UNITS_PER_METER};
+use hud::{color_for, HudState, HudView, KillFeedEntry};
+use menu::{Menu, MenuAction};
 use rust_engine::net::{NetSim, NetSocket};
 use rust_engine::prelude::*;
+pub use settings::Settings;
 use sounds::Sounds;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use visuals::{muzzle_offset, view_rotation, Visuals, VmAnim};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use visuals::{muzzle_offset, view_rotation, PlayerPose, Visuals, VmAnim};
+use widgets::{Gui, ACCENT};
 
 /// How far behind the server remote players are drawn.
 const INTERP_DELAY: f64 = 0.1;
 
-pub struct ClientConfig {
-    pub server: SocketAddr,
-    pub name: String,
-    /// CS-style sensitivity (0.022° per mouse count × sensitivity).
-    pub sensitivity: f32,
-    /// Vertical field of view in degrees.
-    pub fov: f32,
-    pub volume: f32,
-    pub sim: NetSim,
+/// What to do right after startup.
+pub enum Startup {
+    Menu,
+    Host(ServerConfig),
+    Connect { addr: SocketAddr, password: String },
 }
 
 enum Phase {
-    Connecting { elapsed: f32, resend: f32 },
+    Menu,
+    Connecting { addr: SocketAddr, password: String, elapsed: f32, resend: f32 },
     Playing,
-    Failed(String),
 }
 
 #[derive(Clone, Copy)]
@@ -48,16 +55,39 @@ struct Remote {
     ducked: bool,
     alive: bool,
     on_ground: bool,
+    weapon: WeaponKind,
+    team: Team,
+}
+
+impl Remote {
+    fn pose(&self, visible: bool) -> PlayerPose {
+        PlayerPose {
+            pos: self.pos,
+            vel: self.vel,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            ducked: self.ducked,
+            on_ground: self.on_ground,
+            alive: self.alive,
+            weapon: self.weapon,
+            visible,
+        }
+    }
 }
 
 pub struct ClientGame {
-    cfg: ClientConfig,
+    settings: Settings,
     socket: NetSocket,
     phase: Phase,
+    startup: Option<Startup>,
+    menu: Menu,
+    server: Option<SocketAddr>,
+    hosted: Option<Arc<AtomicBool>>,
     clock: f64,
     my_id: u8,
     move_cfg: MoveConfig,
     map: Option<Map>,
+    server_name: String,
     visuals: Option<Visuals>,
     sounds: Sounds,
     hud: HudState,
@@ -65,7 +95,7 @@ pub struct ClientGame {
     // input
     yaw: f32,
     pitch: f32,
-    menu: bool,
+    paused: bool,
     jump_latch: bool,
     attack_latch: bool,
     alt_latch: bool,
@@ -96,30 +126,41 @@ pub struct ClientGame {
     ack_event: u32,
     rtt: f32,
     time_left: f32,
+    mode: GameMode,
+    round: RoundInfo,
+    team_scores: [i32; 2],
+    frag_limit: u16,
+    spectate: Option<u8>,
 
     // view effects
     anim: VmAnim,
     punch: f32,
+    menu_orbit: f32,
 }
 
 impl ClientGame {
-    pub fn new(cfg: ClientConfig) -> anyhow::Result<Self> {
+    pub fn new(settings: Settings, startup: Startup, sim: NetSim) -> anyhow::Result<Self> {
         let mut socket = NetSocket::bind("0.0.0.0:0", PROTOCOL_ID)?;
-        socket.sim = cfg.sim;
+        socket.sim = sim;
         Ok(Self {
-            cfg,
+            settings,
             socket,
-            phase: Phase::Connecting { elapsed: 0.0, resend: 0.0 },
+            phase: Phase::Menu,
+            startup: Some(startup),
+            menu: Menu::new(),
+            server: None,
+            hosted: None,
             clock: 0.0,
             my_id: 0,
             move_cfg: MoveConfig::default(),
             map: None,
+            server_name: String::new(),
             visuals: None,
             sounds: Sounds::new(),
             hud: HudState::default(),
             yaw: 0.0,
             pitch: 0.0,
-            menu: false,
+            paused: false,
             jump_latch: false,
             attack_latch: false,
             alt_latch: false,
@@ -146,21 +187,45 @@ impl ClientGame {
             ack_event: 0,
             rtt: 0.0,
             time_left: 0.0,
+            mode: GameMode::Deathmatch,
+            round: RoundInfo::default(),
+            team_scores: [0; 2],
+            frag_limit: 0,
+            spectate: None,
             anim: VmAnim::default(),
             punch: 0.0,
+            menu_orbit: 0.0,
         })
     }
 
     fn send(&mut self, msg: &ClientMsg) {
-        let _ = self.socket.send(self.cfg.server, msg);
+        if let Some(addr) = self.server {
+            let _ = self.socket.send(addr, msg);
+        }
     }
 
     fn name_of(&self, id: u8) -> String {
         self.roster.iter().find(|p| p.id == id).map_or_else(|| format!("#{id}"), |p| p.name.clone())
     }
 
+    fn team_of(&self, id: u8) -> Team {
+        self.roster.iter().find(|p| p.id == id).map_or(Team::None, |p| p.team)
+    }
+
+    fn my_team(&self) -> Team {
+        self.team_of(self.my_id)
+    }
+
+    fn color_of(&self, id: u8) -> [f32; 3] {
+        color_for(self.mode, self.team_of(id), id)
+    }
+
     fn render_tick(&self) -> f64 {
         ((self.server_time - INTERP_DELAY) / TICK_DT as f64).max(0.0)
+    }
+
+    fn frozen(&self) -> bool {
+        self.mode == GameMode::Rounds && self.round.phase == RoundPhase::Freeze
     }
 
     fn zoom_fov(&self) -> Option<f32> {
@@ -169,38 +234,134 @@ impl ClientGame {
         (w.zoom > 0 && self.pred.alive).then(|| fovs[(w.zoom - 1) as usize])
     }
 
+    // ------------------------------------------------------------- sessions
+
+    fn reset_session(&mut self, ctx: &mut Context) {
+        self.pending.clear();
+        self.snapshots.clear();
+        self.roster.clear();
+        self.remotes.clear();
+        self.pred = PlayerState::default();
+        self.prev_pred = self.pred;
+        self.seq = 0;
+        self.ack_event = 0;
+        self.latest_tick = 0;
+        self.server_time = 0.0;
+        self.rtt = 0.0;
+        self.hud = HudState::default();
+        self.spectate = None;
+        self.paused = false;
+        if let Some(v) = self.visuals.as_mut() {
+            v.clear(ctx);
+        }
+    }
+
+    fn connect(&mut self, ctx: &mut Context, addr: SocketAddr, password: String) {
+        self.reset_session(ctx);
+        self.server = Some(addr);
+        self.phase = Phase::Connecting { addr, password, elapsed: 0.0, resend: 0.0 };
+    }
+
+    fn host(&mut self, ctx: &mut Context, cfg: ServerConfig) {
+        let port = cfg.port;
+        match Server::new(cfg, true) {
+            Ok(server) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let flag = stop.clone();
+                std::thread::spawn(move || server.run(flag, None));
+                self.hosted = Some(stop);
+                self.connect(ctx, SocketAddr::from(([127, 0, 0, 1], port)), self.settings.host_password.clone());
+            }
+            Err(e) => {
+                self.menu.message = Some(format!("Can't host on port {port}: {e}"));
+                self.phase = Phase::Menu;
+            }
+        }
+    }
+
+    fn host_from_settings(&mut self, ctx: &mut Context) {
+        let st = &self.settings;
+        let cfg = ServerConfig {
+            name: st.host_name.clone(),
+            password: st.host_password.clone(),
+            mode: st.host_mode,
+            bots: st.host_bots,
+            bot_skill: st.host_skill,
+            port: DEFAULT_PORT,
+            ..Default::default()
+        };
+        self.host(ctx, cfg);
+    }
+
+    /// Leave the game and go back to the main menu.
+    fn disconnect(&mut self, ctx: &mut Context, message: Option<String>) {
+        for _ in 0..3 {
+            self.send(&ClientMsg::Disconnect);
+        }
+        self.socket.flush();
+        if let Some(stop) = self.hosted.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.server = None;
+        self.reset_session(ctx);
+        self.phase = Phase::Menu;
+        self.menu.message = message;
+        ctx.set_cursor_grabbed(false);
+    }
+
+    fn load_map(&mut self, ctx: &mut Context, source: &str) -> anyhow::Result<()> {
+        let map = Map::parse(source)?;
+        if let Some(v) = &mut self.visuals {
+            v.load_map(ctx, &map);
+        }
+        self.map = Some(map);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ net
 
     fn receive(&mut self, ctx: &mut Context) {
         while let Some((from, msg)) = self.socket.recv::<ServerMsg>() {
-            if from != self.cfg.server {
+            if let ServerMsg::Info(info) = msg {
+                self.menu.on_info(from, info, &self.settings);
+                continue;
+            }
+            if Some(from) != self.server {
                 continue;
             }
             match msg {
-                ServerMsg::Welcome { id, map, cfg, .. } => {
-                    if !matches!(self.phase, Phase::Connecting { .. }) {
-                        continue;
-                    }
-                    match Map::parse(&map) {
-                        Ok(map) => {
+                ServerMsg::Welcome { id, map, cfg, server_name, mode, .. } => {
+                    let Phase::Connecting { addr, .. } = &self.phase else { continue };
+                    let addr = *addr;
+                    match self.load_map(ctx, &map) {
+                        Ok(()) => {
                             self.my_id = id;
                             self.move_cfg = cfg;
-                            if let Some(v) = &mut self.visuals {
-                                v.load_map(ctx, &map);
-                            }
-                            self.map = Some(map);
+                            self.mode = mode;
+                            self.server_name = server_name.clone();
                             self.phase = Phase::Playing;
-                            self.hud.banner = Some(("Welcome to STRAFE  -  ESC for controls".into(), 5.0));
+                            if self.hosted.is_none() {
+                                self.settings.add_recent(&addr.to_string());
+                                self.settings.save();
+                            }
+                            self.hud.banner = Some((format!("{server_name}  -  {}   (ESC for menu)", mode.title()), 5.0));
                         }
-                        Err(e) => self.phase = Phase::Failed(format!("bad map from server: {e}")),
+                        Err(e) => self.disconnect(ctx, Some(format!("Bad map from server: {e}"))),
                     }
                 }
-                ServerMsg::Reject { reason } => self.phase = Phase::Failed(format!("Rejected: {reason}")),
+                ServerMsg::Reject { reason } => self.disconnect(ctx, Some(format!("Disconnected: {reason}"))),
+                ServerMsg::ChangeMap { map, mode } => {
+                    if matches!(self.phase, Phase::Playing) && self.load_map(ctx, &map).is_ok() {
+                        self.mode = mode;
+                        self.hud.banner = Some((format!("{}  -  {}", self.map.as_ref().unwrap().name, mode.title()), 4.0));
+                    }
+                }
                 ServerMsg::Snapshot(s) => {
                     if matches!(self.phase, Phase::Playing) {
                         self.on_snapshot(ctx, *s);
                     }
                 }
+                ServerMsg::Info(_) => {}
             }
         }
     }
@@ -219,6 +380,10 @@ impl ClientGame {
                 self.server_time += (target - self.server_time) * 0.1;
             }
             self.time_left = s.time_left;
+            self.mode = s.mode;
+            self.round = s.round;
+            self.team_scores = s.team_scores;
+            self.frag_limit = s.frag_limit;
             self.snapshots.push_back((s.tick, s.players.clone()));
             while self.snapshots.front().is_some_and(|(t, _)| *t + 128 < s.tick) {
                 self.snapshots.pop_front();
@@ -252,12 +417,12 @@ impl ClientGame {
             simulate(self.my_id, &mut st, cmd, &self.move_cfg, &map.world, TICK_DT);
         }
         if !was_alive && st.alive {
-            // Respawned: snap everything.
             self.yaw = st.yaw;
             self.pitch = 0.0;
             self.prev_pred = st;
             self.smooth = Vec3::ZERO;
             self.hud.killed_by = None;
+            self.spectate = None;
         } else {
             let correction = st.mv.pos - self.pred.mv.pos;
             if correction.length() < 2.0 {
@@ -288,11 +453,14 @@ impl ClientGame {
                 if victim == self.my_id {
                     self.hud.killed_by = Some((kn.clone(), weapon));
                 }
+                let (killer_color, victim_color) = (self.color_of(killer), self.color_of(victim));
                 self.hud.feed.push(KillFeedEntry {
                     killer: kn,
                     killer_id: killer,
                     victim: vn,
                     victim_id: victim,
+                    killer_color,
+                    victim_color,
                     weapon,
                     tricks: flags,
                     info: None,
@@ -307,27 +475,24 @@ impl ClientGame {
                     ctx.audio.play(s, 0.45);
                 }
                 if let (Some(r), Some(v)) = (self.remote(victim), self.visuals.as_mut()) {
-                    let hb = crate::shared::player::hitboxes(r.pos, r.ducked);
+                    let hb = hitboxes(r.pos, r.ducked);
                     let at = if headshot { hb.head_center } else { (hb.body_min + hb.body_max) * 0.5 + Vec3::Y * 0.3 };
                     v.blood(ctx, at, headshot);
                 }
             }
-            GameEvent::Shot { shooter, weapon, from, to, impact, normal } => {
+            GameEvent::Shot { shooter, weapon, from, to, impacts } => {
                 if shooter == self.my_id {
-                    return; // already predicted locally
+                    return; // predicted locally
                 }
-                let muzzle = self
-                    .remote(shooter)
-                    .map_or(from, |r| Visuals::remote_muzzle(r.pos, r.yaw, r.pitch, r.ducked));
-                let sound = self.weapon_sound(weapon);
-                ctx.audio.play_at(sound, from, 1.0);
+                let muzzle = self.remote(shooter).map_or(from, |r| Visuals::remote_muzzle(&r.pose(true)));
+                ctx.audio.play_at(self.weapon_sound(weapon), from, 1.0);
                 if let Some(v) = self.visuals.as_mut() {
                     if weapon != WeaponKind::Knife {
                         v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
                         v.muzzle_flash(ctx, muzzle);
                     }
-                    if let Some(p) = impact {
-                        v.impact(ctx, p, normal);
+                    for (p, n) in impacts {
+                        v.impact(ctx, p, n);
                     }
                 }
             }
@@ -336,14 +501,33 @@ impl ClientGame {
                 killer_id: 0,
                 victim: String::new(),
                 victim_id: 0,
+                killer_color: [1.0; 3],
+                victim_color: [1.0; 3],
                 weapon: WeaponKind::Knife,
                 tricks: 0,
                 info: Some(text),
                 age: 0.0,
             }),
-            GameEvent::MatchOver { winner } => {
-                let name = self.name_of(winner);
-                self.hud.banner = Some((format!("MATCH OVER  -  {name} WINS"), 7.0));
+            GameEvent::RoundStart { round } => {
+                self.hud.banner = Some((format!("ROUND {round}"), 2.5));
+            }
+            GameEvent::RoundEnd { winner } => {
+                let text = match winner {
+                    Team::None => "ROUND DRAW".to_string(),
+                    t => format!("{} WINS THE ROUND", t.name()),
+                };
+                if winner != Team::None {
+                    ctx.audio.play(if winner == self.my_team() { &self.sounds.kill } else { &self.sounds.hurt }, 0.6);
+                }
+                self.hud.banner = Some((text, 4.0));
+            }
+            GameEvent::MatchOver { winner, team } => {
+                let text = if team != Team::None {
+                    format!("MATCH OVER  -  {} TEAM WINS   (MVP {})", team.name(), self.name_of(winner))
+                } else {
+                    format!("MATCH OVER  -  {} WINS", self.name_of(winner))
+                };
+                self.hud.banner = Some((text, 7.0));
             }
         }
     }
@@ -365,60 +549,38 @@ impl ClientGame {
             let fs = ctx.is_fullscreen();
             ctx.set_fullscreen(!fs);
         }
-        if input.key_pressed(KeyCode::F10) {
-            self.send(&ClientMsg::Disconnect);
-            ctx.exit();
+        if !matches!(self.phase, Phase::Playing) {
+            ctx.set_cursor_grabbed(false);
+            return;
         }
         if input.key_pressed(KeyCode::Escape) {
-            self.menu = !self.menu;
+            self.paused = !self.paused;
         }
-        if !ctx.is_cursor_grabbed() && !self.menu && input.mouse_pressed(MouseButton::Left) {
-            // first click just grabs the mouse
+        if !ctx.is_cursor_grabbed() && !self.paused && input.mouse_pressed(MouseButton::Left) {
             ctx.set_cursor_grabbed(true);
             return;
         }
-        if self.menu && input.mouse_pressed(MouseButton::Left) {
-            self.menu = false;
-        }
-        ctx.set_cursor_grabbed(!self.menu && matches!(self.phase, Phase::Playing));
-
-        if self.menu {
-            if input.key_pressed(KeyCode::BracketLeft) {
-                self.cfg.sensitivity = (self.cfg.sensitivity - 0.1).max(0.1);
-            }
-            if input.key_pressed(KeyCode::BracketRight) {
-                self.cfg.sensitivity += 0.1;
-            }
-            if input.key_pressed(KeyCode::Minus) {
-                self.cfg.volume = (self.cfg.volume - 0.1).max(0.0);
-            }
-            if input.key_pressed(KeyCode::Equal) {
-                self.cfg.volume = (self.cfg.volume + 0.1).min(1.0);
-            }
-            if input.key_pressed(KeyCode::Comma) {
-                self.cfg.fov = (self.cfg.fov - 2.0).max(50.0);
-            }
-            if input.key_pressed(KeyCode::Period) {
-                self.cfg.fov = (self.cfg.fov + 2.0).min(110.0);
-            }
-            ctx.audio.master_volume = self.cfg.volume;
+        ctx.set_cursor_grabbed(!self.paused);
+        if self.paused || !ctx.is_cursor_grabbed() {
             return;
         }
-        if !ctx.is_cursor_grabbed() {
-            return;
+        if input.key_pressed(KeyCode::KeyM) && self.mode.is_team() {
+            let team = self.my_team().other();
+            self.send(&ClientMsg::ChangeTeam { team });
         }
 
-        // Mouse look (CS units), scaled down while zoomed.
-        let mut sens = (0.022f32).to_radians() * self.cfg.sensitivity;
+        let mut sens = (0.022f32).to_radians() * self.settings.sensitivity;
         if let Some(z) = self.zoom_fov() {
-            sens *= (z.to_radians() * 0.5).tan() / (self.cfg.fov.to_radians() * 0.5).tan();
+            sens *= (z.to_radians() * 0.5).tan() / (self.settings.fov.to_radians() * 0.5).tan();
         }
         let d = input.mouse_delta();
         self.yaw = (self.yaw + d.x * sens).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch - d.y * sens).clamp(-1.55, 1.55);
         self.anim.sway = (self.anim.sway + d * 0.002).clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
 
-        // Scroll wheel jumps, like every bhop config ever.
+        if !self.pred.alive && input.mouse_pressed(MouseButton::Left) {
+            self.next_spectate();
+        }
         self.jump_latch |= input.key_pressed(KeyCode::Space) || input.scroll() != 0.0;
         self.attack_latch |= input.mouse_pressed(MouseButton::Left);
         self.alt_latch |= input.mouse_pressed(MouseButton::Right);
@@ -439,7 +601,7 @@ impl ClientGame {
 
     fn make_cmd(&mut self, ctx: &Context) -> UserCmd {
         let i = &ctx.input;
-        let active = ctx.is_cursor_grabbed() && !self.menu;
+        let active = ctx.is_cursor_grabbed() && !self.paused;
         let mut cmd = UserCmd { yaw: self.yaw, pitch: self.pitch, ..Default::default() };
         if active {
             cmd.forward = i.axis(KeyCode::KeyS, KeyCode::KeyW) as i8;
@@ -466,11 +628,33 @@ impl ClientGame {
             cmd.buttons = b;
             cmd.select = self.select_latch;
         }
+        if self.frozen() {
+            freeze_cmd(&mut cmd);
+        }
         self.jump_latch = false;
         self.attack_latch = false;
         self.alt_latch = false;
         self.select_latch = 0;
         cmd
+    }
+
+    fn next_spectate(&mut self) {
+        let team = self.my_team();
+        let candidates: Vec<u8> = self
+            .remotes
+            .iter()
+            .filter(|r| r.alive && (!self.mode.is_team() || r.team == team))
+            .map(|r| r.id)
+            .collect();
+        if candidates.is_empty() {
+            self.spectate = None;
+            return;
+        }
+        let next = match self.spectate.and_then(|cur| candidates.iter().position(|&c| c == cur)) {
+            Some(i) => candidates[(i + 1) % candidates.len()],
+            None => candidates[0],
+        };
+        self.spectate = Some(next);
     }
 
     // ------------------------------------------------------------ simulate
@@ -500,32 +684,29 @@ impl ClientGame {
     }
 
     fn on_local_events(&mut self, ctx: &mut Context, map: &Map, ev: SimEvents, cmd: &UserCmd) {
-        let p = &self.pred;
         if let Some(shot) = ev.weapon.shot {
             let def = shot.weapon.def();
             ctx.audio.play(self.weapon_sound(shot.weapon), if shot.weapon == WeaponKind::Knife { 0.6 } else { 0.55 });
             self.anim.kick = 1.0;
             self.punch += def.recoil * 0.6;
             if shot.weapon != WeaponKind::Knife {
-                let wall = map.world.trace_ray(shot.origin, shot.origin + shot.dir * def.range);
-                let mut end_dist = wall.fraction * def.range;
-                let mut hit_player = false;
-                for r in self.remotes.iter().filter(|r| r.alive) {
+                let path = trace_bullet(&map.world, shot.origin, shot.dir, def);
+                let mut end_dist = path.stop;
+                let team = self.my_team();
+                for r in self.remotes.iter().filter(|r| r.alive && (team == Team::None || r.team != team)) {
                     if let Some((d, _)) = ray_player(shot.origin, shot.dir, r.pos, r.ducked) {
                         if d < end_dist && !def.penetrates_players {
                             end_dist = d;
-                            hit_player = true;
                         }
                     }
                 }
                 let rot = view_rotation(self.yaw, self.pitch);
-                let muzzle = p.mv.eye() + rot * muzzle_offset(shot.weapon);
-                let end = shot.origin + shot.dir * end_dist;
+                let muzzle = self.pred.mv.eye() + rot * muzzle_offset(shot.weapon);
                 if let Some(v) = self.visuals.as_mut() {
-                    v.tracer(ctx, muzzle, end, Vec3::new(1.0, 0.9, 0.6));
+                    v.tracer(ctx, muzzle, shot.origin + shot.dir * end_dist, Vec3::new(1.0, 0.9, 0.6));
                     v.muzzle_flash(ctx, muzzle);
-                    if wall.fraction < 1.0 && !hit_player {
-                        v.impact(ctx, wall.end, wall.normal);
+                    for (p, n) in path.impacts.iter().filter(|(p, _)| p.distance(shot.origin) <= end_dist + 0.01) {
+                        v.impact(ctx, *p, *n);
                     }
                 }
             }
@@ -541,7 +722,6 @@ impl ClientGame {
         }
         if ev.mv.jumped {
             ctx.audio.play(&self.sounds.step, 0.3);
-            // Speedometer turns green/red depending on whether this hop gained speed.
             let speed = self.pred.mv.horizontal_speed();
             self.hud.speed_color = if self.jump_speed == 0.0 { 0.0 } else if speed > self.jump_speed + 0.01 { 1.0 } else { -1.0 };
             self.jump_speed = speed;
@@ -599,55 +779,76 @@ impl ClientGame {
                 ducked: p1.ducked,
                 alive: p1.alive,
                 on_ground: p1.on_ground,
+                weapon: p1.weapon,
+                team: p1.team,
             });
         }
     }
 
     // --------------------------------------------------------------- visuals
 
+    fn update_menu_camera(&mut self, ctx: &mut Context, dt: f32) {
+        self.menu_orbit += dt * 0.05;
+        let a = self.menu_orbit;
+        ctx.camera.position = Vec3::new(a.cos() * 34.0, 16.0, a.sin() * 34.0);
+        ctx.camera.look_at(Vec3::new(0.0, 2.0, 0.0));
+        ctx.camera.fov_y = 60f32.to_radians();
+        if let Some(v) = self.visuals.as_mut() {
+            v.update_effects(ctx, dt);
+        }
+    }
+
     fn update_scene(&mut self, ctx: &mut Context, dt: f32) {
         self.interpolate_remotes();
         let alpha = (self.tick_acc / TICK_DT).clamp(0.0, 1.0);
         self.smooth *= (-dt * 12.0).exp();
-        // Smooth the view height when crouching on the ground (in the air the
-        // feet move instead, so the eye stays put).
         if self.pred.mv.ducked != self.was_ducked {
             if self.pred.mv.on_ground {
-                let (from, to) = if self.pred.mv.ducked {
-                    (crate::shared::movement::STAND_EYE, crate::shared::movement::CROUCH_EYE)
-                } else {
-                    (crate::shared::movement::CROUCH_EYE, crate::shared::movement::STAND_EYE)
-                };
+                let (from, to) = if self.pred.mv.ducked { (STAND_EYE, CROUCH_EYE) } else { (CROUCH_EYE, STAND_EYE) };
                 self.duck_offset += from - to;
             }
             self.was_ducked = self.pred.mv.ducked;
         }
         self.duck_offset *= (-dt * 14.0).exp();
 
-        let pos = self.prev_pred.mv.pos.lerp(self.pred.mv.pos, alpha) + self.smooth;
-        let eye = pos + Vec3::Y * (self.pred.mv.eye_height() + self.duck_offset);
+        // Spectate a teammate in team rounds while dead.
+        if !self.pred.alive && self.mode == GameMode::Rounds && self.respawn_in < 0.0 {
+            if self.spectate.and_then(|id| self.remote(id)).is_none_or(|r| !r.alive) {
+                self.next_spectate();
+            }
+        } else {
+            self.spectate = None;
+        }
+        let spectated = self.spectate.and_then(|id| self.remote(id));
 
-        // Camera follows the spray at half strength (bullets go where the full
-        // recoil points), plus a quick decaying kick.
-        let recoil_index = self.prev_pred.weapon.recoil_index + (self.pred.weapon.recoil_index - self.prev_pred.weapon.recoil_index) * alpha;
+        let pos = self.prev_pred.mv.pos.lerp(self.pred.mv.pos, alpha) + self.smooth;
+        let mut eye = pos + Vec3::Y * (self.pred.mv.eye_height() + self.duck_offset);
+        let recoil_index =
+            self.prev_pred.weapon.recoil_index + (self.pred.weapon.recoil_index - self.prev_pred.weapon.recoil_index) * alpha;
         let (rp, ry) = recoil_offset(self.pred.weapon.current, recoil_index);
         self.punch *= (-dt * 18.0).exp();
-        let view_yaw = self.yaw + ry * 0.5;
-        let view_pitch = (self.pitch + rp * 0.5 + self.punch).clamp(-1.55, 1.55);
-        let fov = self.zoom_fov().unwrap_or(self.cfg.fov);
+        let mut view_yaw = self.yaw + ry * 0.5;
+        let mut view_pitch = (self.pitch + rp * 0.5 + self.punch).clamp(-1.55, 1.55);
+        if let Some(r) = spectated {
+            eye = r.pos + Vec3::Y * if r.ducked { CROUCH_EYE } else { STAND_EYE };
+            view_yaw = r.yaw;
+            view_pitch = r.pitch;
+        }
+        let fov = self.zoom_fov().unwrap_or(self.settings.fov);
         ctx.camera.position = eye;
         ctx.camera.yaw = view_yaw;
         ctx.camera.pitch = view_pitch;
         ctx.camera.fov_y = fov.to_radians();
         ctx.camera.near = 0.03;
         ctx.audio.set_listener(eye, ctx.camera.right());
+        ctx.audio.master_volume = self.settings.volume;
 
-        // Remote players.
         let remotes = self.remotes.clone();
         let present: Vec<u8> = remotes.iter().map(|r| r.id).collect();
+        let colors: Vec<[f32; 3]> = remotes.iter().map(|r| self.color_of(r.id)).collect();
         if let Some(v) = self.visuals.as_mut() {
-            for r in &remotes {
-                v.update_player(ctx, r.id, r.pos, r.yaw, r.pitch, r.ducked, r.alive);
+            for (r, c) in remotes.iter().zip(colors) {
+                v.update_player(ctx, r.id, c, r.pose(Some(r.id) != self.spectate), dt);
             }
             v.remove_missing_players(ctx, &present);
         }
@@ -663,7 +864,6 @@ impl ClientGame {
             }
         }
 
-        // First-person weapon.
         let w = &self.pred.weapon;
         let def = w.current.def();
         let speed_frac = (self.pred.mv.horizontal_speed() / self.move_cfg.max_speed).min(1.5);
@@ -679,7 +879,7 @@ impl ClientGame {
         self.anim.air += (air_target - self.anim.air) * (dt * 6.0).min(1.0);
         self.anim.reload = if w.reload > 0.0 { 1.0 - w.reload / def.reload_time } else { 0.0 };
         self.anim.deploy = if def.deploy_time > 0.0 { w.deploy / def.deploy_time } else { 0.0 };
-        let visible = self.pred.alive && w.zoom == 0 && matches!(self.phase, Phase::Playing);
+        let visible = self.pred.alive && w.zoom == 0;
         let anim = self.anim;
         let current = w.current;
         if let Some(v) = self.visuals.as_mut() {
@@ -688,20 +888,45 @@ impl ClientGame {
         }
     }
 
+    /// Names above teammates' heads.
+    fn draw_nametags(&self, ctx: &mut Context) {
+        if !self.mode.is_team() {
+            return;
+        }
+        let team = self.my_team();
+        let size = ctx.ui.size();
+        let vp = ctx.camera.view_proj(size.x / size.y);
+        let s = (size.y / 720.0).max(0.6);
+        for r in self.remotes.iter().filter(|r| r.alive && r.team == team && Some(r.id) != self.spectate) {
+            let head = r.pos + Vec3::Y * 2.15;
+            let clip = vp * head.extend(1.0);
+            if clip.w <= 0.1 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
+                continue;
+            }
+            let (x, y) = ((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y);
+            let c = team.color();
+            ctx.ui.text_centered(x, y, 10.0 * s, [c[0], c[1], c[2], 0.9], &self.name_of(r.id));
+        }
+    }
+
     fn draw_hud(&mut self, ctx: &mut Context) {
         let status = match &self.phase {
-            Phase::Connecting { elapsed, .. } => {
-                Some(format!("Connecting to {}{}", self.cfg.server, ".".repeat((*elapsed * 2.0) as usize % 4)))
+            Phase::Connecting { addr, elapsed, .. } => {
+                Some(format!("Connecting to {addr}{}", ".".repeat((*elapsed * 2.0) as usize % 4)))
             }
-            Phase::Failed(reason) => Some(format!("{reason}   (F10 to quit)")),
-            Phase::Playing => None,
+            _ => None,
         };
+        self.draw_nametags(ctx);
         let w = &self.pred.weapon;
         let speed_frac = self.pred.mv.horizontal_speed() / self.move_cfg.max_speed;
         let spread = current_spread(w, speed_frac, self.pred.mv.on_ground, self.pred.mv.ducked);
         let h = ctx.ui.size().y;
-        let fov = ctx.camera.fov_y;
-        let spread_px = spread.tan() / (fov * 0.5).tan() * h * 0.5;
+        let spread_px = spread.tan() / (ctx.camera.fov_y * 0.5).tan() * h * 0.5;
+        let spectating = self.spectate.map(|id| self.name_of(id));
         let view = HudView {
             my_id: self.my_id,
             alive: self.pred.alive,
@@ -715,27 +940,91 @@ impl ClientGame {
             speed_ups: self.pred.mv.horizontal_speed() * UNITS_PER_METER,
             respawn_in: self.respawn_in,
             players: &self.roster,
-            show_scores: ctx.input.key_down(KeyCode::Tab),
+            show_scores: ctx.input.key_down(KeyCode::Tab) && !self.paused,
             fps: ctx.time.fps(),
             ping: self.rtt,
             time_left: self.time_left,
-            menu: self.menu.then_some(MenuView { sensitivity: self.cfg.sensitivity, volume: self.cfg.volume, fov: self.cfg.fov }),
             status,
+            paused: self.paused,
+            mode: self.mode,
+            round: self.round,
+            team_scores: self.team_scores,
+            frag_limit: self.frag_limit,
+            my_team: self.my_team(),
+            spectating,
+            server_name: self.server_name.clone(),
         };
         hud::draw(&mut ctx.ui, &self.hud, &view);
+    }
+
+    /// Clickable in-game menu (Esc).
+    fn draw_pause_menu(&mut self, ctx: &mut Context) {
+        let input = ctx.input.clone();
+        let mut g = Gui::new(&mut ctx.ui, &input);
+        let s = g.s;
+        let size = g.size();
+        g.ui.rect(0.0, 0.0, size.x, size.y, [0.0, 0.0, 0.0, 0.5]);
+        let (pw, ph) = (440.0 * s, 470.0 * s);
+        let (x, y0) = (size.x * 0.5 - pw * 0.5, size.y * 0.5 - ph * 0.5);
+        g.panel(x, y0, pw, ph);
+        let ix = x + 24.0 * s;
+        let iw = pw - 48.0 * s;
+        g.label(ix, y0 + 20.0 * s, 22.0, ACCENT, "PAUSED");
+        let mut y = y0 + 64.0 * s;
+        let mut leave = false;
+        let mut quit = false;
+        if g.button(ix, y, iw, 38.0 * s, "RESUME") {
+            self.paused = false;
+        }
+        y += 48.0 * s;
+        if self.mode.is_team() {
+            let team = self.my_team();
+            let half = (iw - 8.0 * s) * 0.5;
+            if g.button_sel(ix, y, half, 34.0 * s, "JOIN RED", team == Team::Red) && team != Team::Red {
+                self.send(&ClientMsg::ChangeTeam { team: Team::Red });
+            }
+            if g.button_sel(ix + half + 8.0 * s, y, half, 34.0 * s, "JOIN BLUE", team == Team::Blue) && team != Team::Blue {
+                self.send(&ClientMsg::ChangeTeam { team: Team::Blue });
+            }
+            y += 46.0 * s;
+        }
+        if menu::settings_steppers(&mut g, ix, y, iw, &mut self.settings) {
+            self.settings.save();
+        }
+        y += 140.0 * s;
+        let label = if self.hosted.is_some() { "END GAME" } else { "DISCONNECT" };
+        if g.button(ix, y, iw, 38.0 * s, label) {
+            leave = true;
+        }
+        y += 48.0 * s;
+        if g.button(ix, y, iw, 38.0 * s, "QUIT TO DESKTOP") {
+            quit = true;
+        }
+        g.label(ix, y0 + ph - 26.0 * s, 10.0, [0.6, 0.6, 0.65, 1.0], "M switch team  -  TAB scores  -  F11 fullscreen");
+        drop(g);
+        if leave {
+            self.disconnect(ctx, None);
+        }
+        if quit {
+            self.disconnect(ctx, None);
+            ctx.exit();
+        }
     }
 }
 
 impl Game for ClientGame {
     fn init(&mut self, ctx: &mut Context) {
         self.visuals = Some(Visuals::new(ctx));
-        ctx.audio.master_volume = self.cfg.volume;
+        ctx.audio.master_volume = self.settings.volume;
         ctx.physics.enabled = false;
         ctx.set_title("STRAFE");
-        ctx.camera.position = Vec3::new(0.0, 20.0, 40.0);
-        ctx.camera.look_at(Vec3::ZERO);
-        let name = self.cfg.name.clone();
-        self.send(&ClientMsg::Connect { version: PROTOCOL_VERSION, name });
+        // The default map is the menu backdrop.
+        let _ = self.load_map(ctx, DEFAULT_MAP);
+        match self.startup.take() {
+            Some(Startup::Host(cfg)) => self.host(ctx, cfg),
+            Some(Startup::Connect { addr, password }) => self.connect(ctx, addr, password),
+            _ => {}
+        }
     }
 
     fn update(&mut self, ctx: &mut Context) {
@@ -748,22 +1037,51 @@ impl Game for ClientGame {
         self.hud.update(dt);
 
         match &mut self.phase {
-            Phase::Connecting { elapsed, resend } => {
+            Phase::Menu => {
+                self.update_menu_camera(ctx, dt);
+                self.menu.update(dt, &mut self.socket, &self.settings);
+                let input = ctx.input.clone();
+                let mut g = Gui::new(&mut ctx.ui, &input);
+                let action = self.menu.draw(&mut g, &mut self.settings);
+                drop(g);
+                if input.key_pressed(KeyCode::Escape) && !self.menu.typing() {
+                    self.menu.screen = menu::Screen::Main;
+                }
+                match action {
+                    MenuAction::None => {}
+                    MenuAction::Host => {
+                        self.menu.message = None;
+                        self.host_from_settings(ctx);
+                    }
+                    MenuAction::Connect { addr, password } => {
+                        self.menu.message = None;
+                        self.connect(ctx, addr, password);
+                    }
+                    MenuAction::Quit => ctx.exit(),
+                }
+                return;
+            }
+            Phase::Connecting { addr, password, elapsed, resend } => {
                 *elapsed += dt;
                 *resend -= dt;
-                let (e, r) = (*elapsed, *resend);
+                let (addr, password, e, r) = (*addr, password.clone(), *elapsed, *resend);
                 if r <= 0.0 {
                     if let Phase::Connecting { resend, .. } = &mut self.phase {
                         *resend = 0.5;
                     }
-                    let name = self.cfg.name.clone();
-                    self.send(&ClientMsg::Connect { version: PROTOCOL_VERSION, name });
+                    let name = self.settings.name.clone();
+                    self.send(&ClientMsg::Connect { version: PROTOCOL_VERSION, name, password });
                 }
-                if e > 15.0 {
-                    self.phase = Phase::Failed(format!("No response from {}", self.cfg.server));
+                if ctx.input.key_pressed(KeyCode::Escape) {
+                    self.disconnect(ctx, None);
+                    return;
                 }
+                if e > 12.0 {
+                    self.disconnect(ctx, Some(format!("No response from {addr}")));
+                    return;
+                }
+                self.update_menu_camera(ctx, dt);
             }
-            Phase::Failed(_) => {}
             Phase::Playing => {
                 self.tick_acc += dt;
                 let mut n = 0;
@@ -775,10 +1093,13 @@ impl Game for ClientGame {
                 if self.tick_acc > TICK_DT {
                     self.tick_acc = 0.0;
                 }
+                self.update_scene(ctx, dt);
             }
         }
-        self.update_scene(ctx, dt);
         self.draw_hud(ctx);
+        if self.paused && matches!(self.phase, Phase::Playing) {
+            self.draw_pause_menu(ctx);
+        }
     }
 }
 
@@ -788,5 +1109,8 @@ impl Drop for ClientGame {
             self.send(&ClientMsg::Disconnect);
         }
         self.socket.flush();
+        if let Some(stop) = self.hosted.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 }

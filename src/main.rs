@@ -1,19 +1,14 @@
 //! STRAFE: a fast multiplayer FPS with Source-style movement.
-//!
-//! ```text
-//! strafe                          host a game (others can join) with bots, and play
-//! strafe --connect HOST[:PORT]    join someone's game
-//! strafe --server                 dedicated server, no window
-//! ```
 
 mod client;
 mod server;
 mod shared;
 
-use client::{ClientConfig, ClientGame};
+use client::{ClientGame, Settings, Startup};
 use rust_engine::net::NetSim;
 use server::{Server, ServerConfig};
 use shared::DEFAULT_PORT;
+use std::io::BufRead;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -22,70 +17,58 @@ const HELP: &str = "\
 STRAFE - fast multiplayer FPS
 
 USAGE:
-    strafe [OPTIONS]                      host a game with bots and play
-    strafe --connect HOST[:PORT]          join a game
-    strafe --server [OPTIONS]             run a dedicated server
+    strafe                                open the main menu
+    strafe --host [OPTIONS]               host a game and play (skips the menu)
+    strafe --connect HOST[:PORT]          join a server (skips the menu)
+    strafe --server [OPTIONS]             run a dedicated server (no window)
 
-SERVER OPTIONS (host / --server):
+SERVER OPTIONS (--host / --server):
+    --config FILE       load settings from a server.cfg file (see deploy/server.cfg)
+    --hostname NAME     name shown in server browsers
     --port N            UDP port (default 27015)
+    --password PW       require a password to join
+    --maxplayers N      (default 16)
+    --mode MODE         ffa | tdm | rounds (default ffa)
     --bots N            number of bots (default 5 when hosting, 0 dedicated)
     --bot-skill F       0.0 - 1.0 (default 0.4)
     --map FILE          custom map file
     --airaccel F        air acceleration (default 100; CS:GO is 12)
     --no-autobhop       require timing jumps instead of holding space
-    --time SECONDS      match length (default 600)
+    --time SECONDS      match length for ffa/tdm (default 600)
 
 CLIENT OPTIONS:
     --name NAME         player name
-    --sens F            sensitivity, CS:GO scale (default 2.0)
-    --fov DEG           vertical field of view (default 74 = CS:GO's 90 at 4:3)
-    --volume F          0.0 - 1.0 (default 0.7)
+    --sens F            sensitivity, CS:GO scale
+    --fov DEG           vertical field of view (74 = CS:GO's 90 at 4:3)
+    --volume F          0.0 - 1.0
     --fullscreen
     --res WxH           window size (default 1600x900)
     --lag MS            simulate network latency (testing)
     --loss PCT          simulate packet loss percent (testing)
+
+The dedicated server reads admin commands from its console: type `help`.
 ";
 
+#[derive(Default)]
 struct Args {
     connect: Option<String>,
+    password: String,
+    host: bool,
     dedicated: bool,
-    port: u16,
+    server_settings: Vec<(String, String)>,
     bots: Option<usize>,
-    bot_skill: f32,
-    map: Option<String>,
-    airaccel: Option<f32>,
-    autobhop: bool,
-    time: f32,
-    name: String,
-    sens: f32,
-    fov: f32,
-    volume: f32,
+    name: Option<String>,
+    sens: Option<f32>,
+    fov: Option<f32>,
+    volume: Option<f32>,
     fullscreen: bool,
-    res: (u32, u32),
+    res: Option<(u32, u32)>,
     lag: f32,
     loss: f32,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
-    let mut a = Args {
-        connect: None,
-        dedicated: false,
-        port: DEFAULT_PORT,
-        bots: None,
-        bot_skill: 0.4,
-        map: None,
-        airaccel: None,
-        autobhop: true,
-        time: 600.0,
-        name: std::env::var("USER").unwrap_or_else(|_| "player".into()),
-        sens: 2.0,
-        fov: 74.0,
-        volume: 0.7,
-        fullscreen: false,
-        res: (1600, 900),
-        lag: 0.0,
-        loss: 0.0,
-    };
+    let mut a = Args::default();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or_else(|| anyhow::anyhow!("{arg} needs a value"));
@@ -95,23 +78,33 @@ fn parse_args() -> anyhow::Result<Args> {
                 std::process::exit(0);
             }
             "--connect" | "-c" => a.connect = Some(val()?),
+            "--host" => a.host = true,
             "--server" => a.dedicated = true,
-            "--port" => a.port = val()?.parse()?,
+            "--password" => {
+                let v = val()?;
+                a.password = v.clone();
+                a.server_settings.push(("password".into(), v));
+            }
+            "--config" => a.server_settings.push(("@config".into(), val()?)),
+            "--hostname" => a.server_settings.push(("hostname".into(), val()?)),
+            "--port" => a.server_settings.push(("port".into(), val()?)),
+            "--maxplayers" => a.server_settings.push(("maxplayers".into(), val()?)),
+            "--mode" => a.server_settings.push(("mode".into(), val()?)),
             "--bots" => a.bots = Some(val()?.parse()?),
-            "--bot-skill" => a.bot_skill = val()?.parse()?,
-            "--map" => a.map = Some(val()?),
-            "--airaccel" => a.airaccel = Some(val()?.parse()?),
-            "--no-autobhop" => a.autobhop = false,
-            "--time" => a.time = val()?.parse()?,
-            "--name" => a.name = val()?,
-            "--sens" => a.sens = val()?.parse()?,
-            "--fov" => a.fov = val()?.parse()?,
-            "--volume" => a.volume = val()?.parse()?,
+            "--bot-skill" => a.server_settings.push(("bot_skill".into(), val()?)),
+            "--map" => a.server_settings.push(("map".into(), val()?)),
+            "--airaccel" => a.server_settings.push(("airaccel".into(), val()?)),
+            "--no-autobhop" => a.server_settings.push(("autobhop".into(), "0".into())),
+            "--time" => a.server_settings.push(("timelimit".into(), val()?)),
+            "--name" => a.name = Some(val()?),
+            "--sens" => a.sens = Some(val()?.parse()?),
+            "--fov" => a.fov = Some(val()?.parse()?),
+            "--volume" => a.volume = Some(val()?.parse()?),
             "--fullscreen" => a.fullscreen = true,
             "--res" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').ok_or_else(|| anyhow::anyhow!("--res expects WxH"))?;
-                a.res = (w.parse()?, h.parse()?);
+                a.res = Some((w.parse()?, h.parse()?));
             }
             "--lag" => a.lag = val()?.parse()?,
             "--loss" => a.loss = val()?.parse()?,
@@ -121,78 +114,96 @@ fn parse_args() -> anyhow::Result<Args> {
     Ok(a)
 }
 
-fn server_config(a: &Args, default_bots: usize) -> anyhow::Result<ServerConfig> {
-    let mut cfg = ServerConfig {
-        port: a.port,
-        bots: a.bots.unwrap_or(default_bots),
-        bot_skill: a.bot_skill,
-        match_time: a.time,
-        ..Default::default()
-    };
-    if let Some(path) = &a.map {
-        cfg.map_source = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("can't read map {path}: {e}"))?;
+fn server_config(a: &Args, default_bots: usize, settings: Option<&Settings>) -> anyhow::Result<ServerConfig> {
+    let mut cfg = ServerConfig { bots: default_bots, ..Default::default() };
+    if let Some(st) = settings {
+        cfg.name = st.host_name.clone();
+        cfg.mode = st.host_mode;
+        cfg.bots = st.host_bots;
+        cfg.bot_skill = st.host_skill;
+        cfg.password = st.host_password.clone();
     }
-    if let Some(aa) = a.airaccel {
-        cfg.move_cfg.air_accelerate = aa;
+    // Config file first, then individual flags override it.
+    for (_, path) in a.server_settings.iter().filter(|(k, _)| k == "@config") {
+        cfg.load_file(path)?;
     }
-    cfg.move_cfg.auto_bhop = a.autobhop;
+    for (k, v) in a.server_settings.iter().filter(|(k, _)| k != "@config") {
+        cfg.set(k, v).map_err(|e| anyhow::anyhow!(e))?;
+    }
+    if let Some(b) = a.bots {
+        cfg.bots = b;
+    }
     Ok(cfg)
 }
 
 fn resolve(host: &str) -> anyhow::Result<SocketAddr> {
     let with_port = if host.contains(':') { host.to_string() } else { format!("{host}:{DEFAULT_PORT}") };
-    with_port.to_socket_addrs()?.next().ok_or_else(|| anyhow::anyhow!("can't resolve {host}"))
+    with_port.to_socket_addrs()?.find(|a| a.is_ipv4()).ok_or_else(|| anyhow::anyhow!("can't resolve {host}"))
+}
+
+fn run_dedicated(args: &Args) -> anyhow::Result<()> {
+    let cfg = server_config(args, 0, None)?;
+    let server = Server::new(cfg, true)?;
+    println!(
+        "STRAFE dedicated server \"{}\" on UDP port {} | {} | map \"{}\" | {} bots{}",
+        server.cfg.name,
+        server.cfg.port,
+        server.cfg.mode.title(),
+        server.map.name,
+        server.cfg.bots,
+        if server.cfg.password.is_empty() { "" } else { " | password protected" }
+    );
+    println!("Type `help` for admin commands.");
+    // Admin console on stdin.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    server.run(Arc::new(AtomicBool::new(false)), Some(rx));
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
-    env_logger_init(args.dedicated);
+    let level = if args.dedicated { "info" } else { "warn" };
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).try_init();
 
     if args.dedicated {
-        let server = Server::new(server_config(&args, 0)?, true)?;
-        println!(
-            "STRAFE dedicated server on UDP port {} | map \"{}\" | {} bots",
-            args.port,
-            server.map.name,
-            server.cfg.bots
-        );
-        server.run(Arc::new(AtomicBool::new(false)));
-        return Ok(());
+        return run_dedicated(&args);
     }
 
-    let server_addr = match &args.connect {
-        Some(host) => resolve(host)?,
-        None => {
-            // Listen server: host in a background thread, then join it.
-            let server = Server::new(server_config(&args, 5)?, true)
-                .map_err(|e| anyhow::anyhow!("can't host on port {}: {e}", args.port))?;
-            println!("Hosting on UDP port {} - friends can join with: strafe --connect <your-ip>", args.port);
-            let stop = Arc::new(AtomicBool::new(false));
-            std::thread::spawn(move || server.run(stop));
-            SocketAddr::from(([127, 0, 0, 1], args.port))
-        }
+    let mut settings = Settings::load();
+    if let Some(n) = &args.name {
+        settings.name = n.clone();
+    }
+    if let Some(v) = args.sens {
+        settings.sensitivity = v;
+    }
+    if let Some(v) = args.fov {
+        settings.fov = v;
+    }
+    if let Some(v) = args.volume {
+        settings.volume = v;
+    }
+
+    let startup = if let Some(host) = &args.connect {
+        Startup::Connect { addr: resolve(host)?, password: args.password.clone() }
+    } else if args.host {
+        let cfg = server_config(&args, 5, Some(&settings))?;
+        settings.host_password = cfg.password.clone();
+        println!("Hosting \"{}\" ({}) on UDP port {}", cfg.name, cfg.mode.title(), cfg.port);
+        Startup::Host(cfg)
+    } else {
+        Startup::Menu
     };
 
-    let client = ClientGame::new(ClientConfig {
-        server: server_addr,
-        name: args.name.clone(),
-        sensitivity: args.sens,
-        fov: args.fov,
-        volume: args.volume,
-        sim: NetSim { latency_ms: args.lag, jitter_ms: args.lag * 0.1, loss: args.loss / 100.0 },
-    })?;
-    let config = rust_engine::EngineConfig {
-        title: "STRAFE".into(),
-        width: args.res.0,
-        height: args.res.1,
-        vsync: false,
-        show_stats: false,
-        fullscreen: args.fullscreen,
-    };
+    let sim = NetSim { latency_ms: args.lag, jitter_ms: args.lag * 0.1, loss: args.loss / 100.0 };
+    let client = ClientGame::new(settings, startup, sim)?;
+    let (width, height) = args.res.unwrap_or((1600, 900));
+    let config = rust_engine::EngineConfig { title: "STRAFE".into(), width, height, vsync: false, show_stats: false, fullscreen: args.fullscreen };
     rust_engine::run(config, client)
-}
-
-fn env_logger_init(verbose: bool) {
-    let level = if verbose { "info" } else { "warn" };
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).try_init();
 }

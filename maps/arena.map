@@ -78,6 +78,13 @@ box   -6 0 27    2 9 40
 color 0.55 0.35 0.85
 ridge  2 0 26   34 7 36  x
 
+# ---- thin wooden panels: wallbang spots ----
+color 0.70 0.55 0.35
+box -12 0 -7   -11.8 2.6 -1
+box  11.8 0 1   12 2.6 7
+box  -4 0 13.8      4 2.4 14
+box  -4 0 -14       4 2.4 -13.8
+
 # ---- lights ----
 light   0 4    0   1.0 0.6 0.3  30 16
 light  30 3   30   0.6 0.4 1.0  30 18
@@ -98,3 +105,17 @@ spawn   8 0  24   -18
 spawn -10 0 -14   145
 spawn  14 0 -24  -150
 spawn -34 4   4    83
+
+# team spawns (team modes): red in the west, blue in the east
+spawn -20 0 -6    90 red
+spawn -20 0 -3    90 red
+spawn -20 0  3    90 red
+spawn -20 0  6    90 red
+spawn -17 0 -4    90 red
+spawn -17 0  4    90 red
+spawn  17 0 -4   -90 blue
+spawn  17 0  0   -90 blue
+spawn  17 0  4   -90 blue
+spawn  14 0 -6   -90 blue
+spawn  14 0  6   -90 blue
+spawn  14 0  0   -90 blue

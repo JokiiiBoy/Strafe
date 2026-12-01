@@ -2,13 +2,17 @@
 
 use super::movement::MoveConfig;
 use super::player::{PlayerState, UserCmd};
+use super::rules::{GameMode, RoundPhase, Team};
 use super::weapons::WeaponKind;
 use rust_engine::glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
-    Connect { version: u32, name: String },
+    Connect { version: u32, name: String, password: String },
+    /// Ask for server info (server browser). Answered even when not connected.
+    Query { nonce: u32 },
+    ChangeTeam { team: Team },
     /// The most recent commands (redundant copies survive packet loss).
     Input { cmds: Vec<UserCmd>, ack_event: u32, client_time: f64, rtt_ms: u16 },
     Disconnect,
@@ -16,9 +20,34 @@ pub enum ClientMsg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
-    Welcome { id: u8, tick_rate: u32, map: String, cfg: MoveConfig },
+    Welcome { id: u8, tick_rate: u32, map: String, cfg: MoveConfig, server_name: String, mode: GameMode },
     Reject { reason: String },
     Snapshot(Box<Snapshot>),
+    Info(ServerInfo),
+    /// The server switched map or mode; reload.
+    ChangeMap { map: String, mode: GameMode },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub nonce: u32,
+    pub version: u32,
+    pub name: String,
+    pub map: String,
+    pub mode: GameMode,
+    pub players: u8,
+    pub bots: u8,
+    pub max_players: u8,
+    pub password: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RoundInfo {
+    pub phase: RoundPhase,
+    pub round: u16,
+    pub wins: [u16; 2],
+    pub alive: [u8; 2],
+    pub rounds_to_win: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +58,13 @@ pub struct Snapshot {
     pub players: Vec<NetPlayer>,
     pub events: Vec<(u32, GameEvent)>,
     pub echo_time: f64,
+    /// Seconds left in the match (deathmatch) or the current phase (rounds).
     pub time_left: f32,
+    pub mode: GameMode,
+    pub round: RoundInfo,
+    /// Team kills in team deathmatch.
+    pub team_scores: [i32; 2],
+    pub frag_limit: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +93,7 @@ pub struct NetPlayer {
     pub score: i32,
     pub ping: u16,
     pub bot: bool,
+    pub team: Team,
 }
 
 pub mod tricks {
@@ -71,8 +107,10 @@ pub mod tricks {
     pub const MIDAIR: u16 = 128;
     pub const KNIFE: u16 = 256;
     pub const QUICKSCOPE: u16 = 512;
+    pub const WALLBANG: u16 = 1024;
 
-    pub const ALL: [(u16, &str, i32); 10] = [
+    pub const ALL: [(u16, &str, i32); 11] = [
+        (WALLBANG, "WALLBANG", 100),
         (HEADSHOT, "HEADSHOT", 50),
         (NOSCOPE, "NOSCOPE", 150),
         (QUICKSCOPE, "QUICKSCOPE", 75),
@@ -98,7 +136,9 @@ pub mod tricks {
 pub enum GameEvent {
     Kill { killer: u8, victim: u8, weapon: WeaponKind, tricks: u16, score: i32 },
     Hit { shooter: u8, victim: u8, damage: u16, headshot: bool },
-    Shot { shooter: u8, weapon: WeaponKind, from: Vec3, to: Vec3, impact: Option<Vec3>, normal: Vec3 },
+    Shot { shooter: u8, weapon: WeaponKind, from: Vec3, to: Vec3, impacts: Vec<(Vec3, Vec3)> },
     Info { text: String },
-    MatchOver { winner: u8 },
+    RoundStart { round: u16 },
+    RoundEnd { winner: Team },
+    MatchOver { winner: u8, team: Team },
 }

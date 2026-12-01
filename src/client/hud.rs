@@ -1,7 +1,8 @@
 //! Heads-up display.
 
 use super::visuals::player_color;
-use crate::shared::protocol::{tricks, NetPlayer};
+use crate::shared::protocol::{tricks, NetPlayer, RoundInfo};
+use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::weapons::WeaponKind;
 use rust_engine::ui::{Color, Ui};
 
@@ -10,6 +11,8 @@ pub struct KillFeedEntry {
     pub killer_id: u8,
     pub victim: String,
     pub victim_id: u8,
+    pub killer_color: [f32; 3],
+    pub victim_color: [f32; 3],
     pub weapon: WeaponKind,
     pub tricks: u16,
     pub info: Option<String>,
@@ -72,14 +75,24 @@ pub struct HudView<'a> {
     pub fps: f32,
     pub ping: f32,
     pub time_left: f32,
-    pub menu: Option<MenuView>,
     pub status: Option<String>,
+    pub paused: bool,
+    pub mode: GameMode,
+    pub round: RoundInfo,
+    pub team_scores: [i32; 2],
+    pub frag_limit: u16,
+    pub my_team: Team,
+    pub spectating: Option<String>,
+    pub server_name: String,
 }
 
-pub struct MenuView {
-    pub sensitivity: f32,
-    pub volume: f32,
-    pub fov: f32,
+/// Color for a player: team color in team modes, personal color otherwise.
+pub fn color_for(mode: GameMode, team: Team, id: u8) -> [f32; 3] {
+    if mode.is_team() && team != Team::None {
+        team.color()
+    } else {
+        player_color(id)
+    }
 }
 
 const CROSSHAIR: Color = [0.3, 1.0, 0.4, 0.9];
@@ -199,11 +212,43 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     ui.text_centered(cx, h - 50.0 * s, 22.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
     ui.text_centered(cx, h - 24.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], "UPS");
 
-    // ---- top left: timer + net ----
+    // ---- top center: timer and team scores ----
     let mins = (v.time_left.max(0.0) / 60.0) as u32;
     let secs = v.time_left.max(0.0) as u32 % 60;
+    let clock = format!("{mins}:{secs:02}");
     ui.rect(cx - 50.0 * s, 8.0 * s, 100.0 * s, 30.0 * s, panel);
-    ui.text_centered(cx, 15.0 * s, 16.0 * s, [1.0, 1.0, 1.0, 1.0], &format!("{mins}:{secs:02}"));
+    ui.text_centered(cx, 15.0 * s, 16.0 * s, [1.0, 1.0, 1.0, 1.0], &clock);
+    if v.mode.is_team() {
+        let (left, right, sub) = match v.mode {
+            GameMode::Rounds => (
+                v.round.wins[0].to_string(),
+                v.round.wins[1].to_string(),
+                format!("{} ALIVE {}", v.round.alive[0], v.round.alive[1]),
+            ),
+            _ => (v.team_scores[0].to_string(), v.team_scores[1].to_string(), format!("FIRST TO {}", v.frag_limit)),
+        };
+        let red = Team::Red.color();
+        let blue = Team::Blue.color();
+        ui.rect(cx - 120.0 * s, 8.0 * s, 70.0 * s, 30.0 * s, [red[0] * 0.5, red[1] * 0.5, red[2] * 0.5, 0.8]);
+        ui.rect(cx + 50.0 * s, 8.0 * s, 70.0 * s, 30.0 * s, [blue[0] * 0.5, blue[1] * 0.5, blue[2] * 0.5, 0.8]);
+        ui.text_centered(cx - 85.0 * s, 14.0 * s, 18.0 * s, [1.0; 4], &left);
+        ui.text_centered(cx + 85.0 * s, 14.0 * s, 18.0 * s, [1.0; 4], &right);
+        ui.text_centered(cx, 44.0 * s, 10.0 * s, [0.85, 0.85, 0.85, 0.9], &sub);
+    }
+    if v.mode == GameMode::Rounds {
+        match v.round.phase {
+            RoundPhase::Warmup => ui.text_centered(cx, 62.0 * s, 12.0 * s, [1.0, 0.85, 0.4, 1.0], "WARMUP - waiting for players on both teams"),
+            RoundPhase::Freeze => {
+                ui.text_centered(cx, h * 0.3, 16.0 * s, [1.0; 4], &format!("ROUND {}", v.round.round));
+                ui.text_centered(cx, h * 0.3 + 26.0 * s, 34.0 * s, [1.0, 0.75, 0.2, 1.0], &format!("{:.0}", v.time_left.ceil()));
+            }
+            _ => {}
+        }
+    }
+    if v.mode.is_team() && v.my_team != Team::None && v.alive {
+        let c = v.my_team.color();
+        ui.rect(16.0 * s, h - 72.0 * s, 170.0 * s, 4.0 * s, [c[0], c[1], c[2], 1.0]);
+    }
     ui.text_shadow(10.0 * s, 10.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], &format!("{:.0} FPS  {:.0} MS", v.fps, v.ping));
 
     // ---- kill feed (top right) ----
@@ -231,9 +276,9 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
                 ui.rect_outline(x0, y, total, fs + 10.0 * s, 2.0 * s, [0.9, 0.2, 0.2, fade]);
             }
             let mut x = x0 + 8.0 * s;
-            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(player_color(e.killer_id), fade), &e.killer);
+            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(e.killer_color, fade), &e.killer);
             x += ui.text_shadow(x, y + 5.0 * s, fs, [0.9, 0.9, 0.9, fade], &weapon);
-            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(player_color(e.victim_id), fade), &e.victim);
+            x += ui.text_shadow(x, y + 5.0 * s, fs, with_alpha(e.victim_color, fade), &e.victim);
             ui.text_shadow(x, y + 5.0 * s, fs, [1.0, 0.8, 0.2, fade], &trick_text);
         }
         y += fs + 14.0 * s;
@@ -251,71 +296,67 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
         ui.text_centered(cx, h * 0.18 + 15.0 * s, 20.0 * s, [1.0, 0.9, 0.4, a], text);
     }
 
-    // ---- death screen ----
-    if !v.alive && v.menu.is_none() {
-        let msg = match &hud.killed_by {
-            Some((name, weapon)) => format!("Killed by {name} ({})", weapon.def().name),
-            None => "You died".to_string(),
-        };
-        ui.text_centered(cx, cy - 20.0 * s, 20.0 * s, [1.0, 0.4, 0.35, 1.0], &msg);
-        ui.text_centered(cx, cy + 14.0 * s, 14.0 * s, [0.9, 0.9, 0.9, 1.0], &format!("Respawning in {:.1}", v.respawn_in));
+    // ---- death screen / spectating ----
+    if !v.alive && !v.paused {
+        if let Some(name) = &v.spectating {
+            ui.rect(cx - 160.0 * s, h - 120.0 * s, 320.0 * s, 44.0 * s, panel);
+            ui.text_centered(cx, h - 114.0 * s, 14.0 * s, [1.0; 4], &format!("SPECTATING {name}"));
+            ui.text_centered(cx, h - 94.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 1.0], "click for next player - you play next round");
+        } else {
+            let msg = match &hud.killed_by {
+                Some((name, weapon)) => format!("Killed by {name} ({})", weapon.def().name),
+                None => "You died".to_string(),
+            };
+            ui.text_centered(cx, cy - 20.0 * s, 20.0 * s, [1.0, 0.4, 0.35, 1.0], &msg);
+            let sub = if v.respawn_in < 0.0 { "You'll play next round".to_string() } else { format!("Respawning in {:.1}", v.respawn_in) };
+            ui.text_centered(cx, cy + 14.0 * s, 14.0 * s, [0.9, 0.9, 0.9, 1.0], &sub);
+        }
     }
 
     // ---- scoreboard ----
     if v.show_scores {
         let mut rows: Vec<&NetPlayer> = v.players.iter().collect();
-        rows.sort_by(|a, b| b.score.cmp(&a.score).then(b.kills.cmp(&a.kills)));
-        let row_h = 26.0 * s;
-        let bw = 620.0 * s;
-        let bh = row_h * (rows.len() as f32 + 2.0) + 10.0 * s;
+        rows.sort_by(|a, b| a.team.index().cmp(&b.team.index()).then(b.score.cmp(&a.score)).then(b.kills.cmp(&a.kills)));
+        let row_h = 24.0 * s;
+        let bw = 640.0 * s;
+        let headers = if v.mode.is_team() { 2.0 } else { 0.0 };
+        let bh = row_h * (rows.len() as f32 + 2.5 + headers) + 10.0 * s;
         let (x0, y0) = (cx - bw * 0.5, cy - bh * 0.5);
-        ui.rect(x0, y0, bw, bh, [0.03, 0.04, 0.06, 0.85]);
+        ui.rect(x0, y0, bw, bh, [0.03, 0.04, 0.06, 0.88]);
+        let fs = 12.0 * s;
+        ui.text(x0 + 20.0 * s, y0 + 10.0 * s, fs, [1.0, 0.6, 0.25, 1.0], &format!("{}  -  {}", v.server_name, v.mode.title()));
         let hdr = [0.6, 0.6, 0.65, 1.0];
-        let fs = 13.0 * s;
-        let cols = [x0 + 20.0 * s, x0 + 300.0 * s, x0 + 400.0 * s, x0 + 470.0 * s, x0 + 540.0 * s];
-        let ty = y0 + 12.0 * s;
+        let cols = [x0 + 20.0 * s, x0 + 320.0 * s, x0 + 420.0 * s, x0 + 490.0 * s, x0 + 560.0 * s];
+        let mut ry = y0 + row_h * 1.3;
         for (x, t) in cols.iter().zip(["PLAYER", "SCORE", "K", "D", "PING"]) {
-            ui.text(*x, ty, fs, hdr, t);
+            ui.text(*x, ry, fs, hdr, t);
         }
-        for (i, p) in rows.iter().enumerate() {
-            let ry = y0 + row_h * (i as f32 + 1.4);
-            if p.id == v.my_id {
-                ui.rect(x0 + 6.0 * s, ry - 6.0 * s, bw - 12.0 * s, row_h, [1.0, 1.0, 1.0, 0.08]);
+        ry += row_h;
+        let mut last_team = None;
+        for p in rows {
+            if v.mode.is_team() && last_team != Some(p.team) {
+                last_team = Some(p.team);
+                let c = p.team.color();
+                let total = if v.mode == GameMode::Rounds { v.round.wins[p.team.index()] as i32 } else { v.team_scores[p.team.index()] };
+                ui.rect(x0 + 6.0 * s, ry - 4.0 * s, bw - 12.0 * s, row_h - 2.0 * s, [c[0] * 0.35, c[1] * 0.35, c[2] * 0.35, 0.9]);
+                ui.text(cols[0], ry, fs, [c[0], c[1], c[2], 1.0], &format!("{} TEAM", p.team.name()));
+                ui.text(cols[1], ry, fs, [1.0; 4], &total.to_string());
+                ry += row_h;
             }
-            let c = player_color(p.id);
+            if p.id == v.my_id {
+                ui.rect(x0 + 6.0 * s, ry - 5.0 * s, bw - 12.0 * s, row_h, [1.0, 1.0, 1.0, 0.08]);
+            }
+            let c = color_for(v.mode, p.team, p.id);
             let name = if p.bot { format!("{} (BOT)", p.name) } else { p.name.clone() };
-            let alive_a = if p.alive { 1.0 } else { 0.5 };
+            let alive_a = if p.alive { 1.0 } else { 0.45 };
             ui.rect(cols[0] - 12.0 * s, ry, 6.0 * s, fs, with_alpha(c, 1.0));
             ui.text(cols[0], ry, fs, [1.0, 1.0, 1.0, alive_a], &name);
             ui.text(cols[1], ry, fs, [1.0, 0.85, 0.3, 1.0], &format!("{}", p.score));
-            ui.text(cols[2], ry, fs, [1.0, 1.0, 1.0, 1.0], &format!("{}", p.kills));
-            ui.text(cols[3], ry, fs, [1.0, 1.0, 1.0, 1.0], &format!("{}", p.deaths));
+            ui.text(cols[2], ry, fs, [1.0; 4], &format!("{}", p.kills));
+            ui.text(cols[3], ry, fs, [1.0; 4], &format!("{}", p.deaths));
             let ping = if p.bot { "BOT".to_string() } else { format!("{}", p.ping) };
             ui.text(cols[4], ry, fs, [0.8, 0.8, 0.8, 1.0], &ping);
-        }
-    }
-
-    // ---- pause menu ----
-    if let Some(m) = &v.menu {
-        ui.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.55]);
-        let lines = [
-            ("PAUSED".to_string(), 32.0, [1.0, 0.55, 0.2, 1.0]),
-            (String::new(), 10.0, [1.0; 4]),
-            ("CLICK or ESC   resume".to_string(), 14.0, [1.0; 4]),
-            (format!("[ / ]   sensitivity  {:.2}", m.sensitivity), 14.0, [1.0; 4]),
-            (format!("- / =   volume  {:.0}%", m.volume * 100.0), 14.0, [1.0; 4]),
-            (format!(", / .   fov  {:.0}", m.fov), 14.0, [1.0; 4]),
-            ("F11     fullscreen".to_string(), 14.0, [1.0; 4]),
-            ("F10     quit".to_string(), 14.0, [1.0; 4]),
-            (String::new(), 10.0, [1.0; 4]),
-            ("WASD move  SPACE/WHEEL jump  CTRL crouch  SHIFT walk".to_string(), 11.0, [0.75, 0.75, 0.75, 1.0]),
-            ("1 AK47  2 DEAGLE  3 KNIFE  4 AWP  Q last weapon  R reload".to_string(), 11.0, [0.75, 0.75, 0.75, 1.0]),
-            ("RMB scope  TAB scores".to_string(), 11.0, [0.75, 0.75, 0.75, 1.0]),
-        ];
-        let mut y = cy - 150.0 * s;
-        for (text, size, color) in lines {
-            ui.text_centered(cx, y, size * s, color, &text);
-            y += (size + 14.0) * s;
+            ry += row_h;
         }
     }
 }

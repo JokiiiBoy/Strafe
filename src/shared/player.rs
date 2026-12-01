@@ -58,6 +58,14 @@ pub struct SimEvents {
     pub weapon: WeaponEvents,
 }
 
+/// Strip movement and attacks from a command (pre-round freeze). Client and
+/// server apply the same filter so prediction stays in sync.
+pub fn freeze_cmd(cmd: &mut UserCmd) {
+    cmd.forward = 0;
+    cmd.side = 0;
+    cmd.buttons &= !(buttons::JUMP | buttons::ATTACK);
+}
+
 pub fn speed_scale(ps: &PlayerState) -> f32 {
     let mut s = ps.weapon.current.def().speed_scale;
     if ps.weapon.zoom > 0 {

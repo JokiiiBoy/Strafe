@@ -56,6 +56,8 @@ pub struct WeaponDef {
     pub speed_scale: f32,
     /// Bullets continue through players (collaterals!).
     pub penetrates_players: bool,
+    /// Meters of wall a bullet can go through (wallbangs).
+    pub penetration: f32,
     /// Vertical FOV (degrees) for each zoom level; empty = no scope.
     pub zoom_fovs: &'static [f32],
 }
@@ -80,6 +82,7 @@ pub static WEAPONS: [WeaponDef; 4] = [
         recoil: 0.0,
         speed_scale: 1.0,
         penetrates_players: false,
+        penetration: 0.0,
         zoom_fovs: &[],
     },
     WeaponDef {
@@ -101,6 +104,7 @@ pub static WEAPONS: [WeaponDef; 4] = [
         recoil: 0.035,
         speed_scale: 0.96,
         penetrates_players: false,
+        penetration: 0.5,
         zoom_fovs: &[],
     },
     WeaponDef {
@@ -122,6 +126,7 @@ pub static WEAPONS: [WeaponDef; 4] = [
         recoil: 0.011,
         speed_scale: 0.86,
         penetrates_players: false,
+        penetration: 0.8,
         zoom_fovs: &[],
     },
     WeaponDef {
@@ -144,6 +149,7 @@ pub static WEAPONS: [WeaponDef; 4] = [
         recoil: 0.06,
         speed_scale: 0.8,
         penetrates_players: true,
+        penetration: 1.6,
         zoom_fovs: &[30.0, 8.0],
     },
 ];
