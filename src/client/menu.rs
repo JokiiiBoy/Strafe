@@ -368,7 +368,7 @@ impl Menu {
     fn settings(&mut self, g: &mut Gui, settings: &mut Settings) -> MenuAction {
         let s = g.s;
         let (x, y0, pw) = (44.0 * s, 150.0 * s, 520.0 * s);
-        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 400.0 * s);
+        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 356.0 * s);
         g.label(x, y0, 18.0, TEXT, "SETTINGS");
         if settings_steppers(g, x, y0 + 44.0 * s, pw, settings) {
             settings.save();
@@ -408,7 +408,7 @@ pub fn mod_maps(mods: &str) -> Vec<String> {
     maps
 }
 
-/// Settings rows (308 px tall at scale 1). Returns true if anything changed.
+/// Settings rows (264 px tall at scale 1). Returns true if anything changed.
 pub fn settings_steppers(g: &mut Gui, x: f32, y: f32, w: f32, settings: &mut Settings) -> bool {
     let s = g.s;
     let mut changed = false;
@@ -437,14 +437,9 @@ pub fn settings_steppers(g: &mut Gui, x: f32, y: f32, w: f32, settings: &mut Set
         settings.shake = (settings.shake + d as f32 * 0.25).clamp(0.0, 1.0);
         changed = true;
     }
-    let d = g.stepper(x, y + 220.0 * s, w, "RETRO FILTER", if settings.retro { "ON" } else { "OFF" });
+    let d = g.stepper(x, y + 220.0 * s, w, "PIXEL SIZE", &format!("{}x", settings.pixel_size));
     if d != 0 {
-        settings.retro = !settings.retro;
-        changed = true;
-    }
-    let d = g.stepper(x, y + 264.0 * s, w, "PIXEL SIZE", &format!("{}x", settings.pixel_size));
-    if d != 0 {
-        settings.pixel_size = (settings.pixel_size as i32 + d).clamp(1, 6) as u32;
+        settings.pixel_size = (settings.pixel_size as i32 + d).clamp(1, 3) as u32;
         changed = true;
     }
     changed

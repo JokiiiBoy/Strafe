@@ -22,7 +22,7 @@ The game opens to the **main menu**:
 
 - **Host game**: pick a mode, a map (or all maps in rotation), number of bots and skill, a server name and an optional password. Friends on your network see it in their server browser. Others join with your IP.
 - **Find servers**: lists internet servers from the master server, servers on your LAN and servers you've joined before, with ping. **Official servers** show a gold `[OFFICIAL]` badge and come first; modded servers are tagged `[MODS]`. Or type an address under *Direct connect*.
-- **Settings**: name, sensitivity (CS scale), FOV, volume, music volume, screen shake, retro filter. Saved to `~/.config/strafe/settings.cfg`.
+- **Settings**: name, sensitivity (CS scale), FOV, volume, music volume, screen shake, pixel size. Saved to `~/.config/strafe/settings.cfg`.
 
 ![Main menu](docs/menu.png) ![Server browser](docs/browser.png)
 
@@ -128,7 +128,7 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 STRAFE looks like a mid-90s software-rendered shooter in the spirit of Quake: dark, brown and rusty, lit by torches and lava.
 
 - **256-color palette.** Every frame snaps to a fixed palette of 16 color ramps (browns, rust, olive, grays, blood, lava, gold...). Light fades to black in visible bands, like an old colormap. The palette is our own, not copied from any game.
-- **Chunky low-resolution pixels** (pixel size 1–6x, default 3x) and no anti-aliasing.
+- **Slightly chunky pixels** (pixel size 1–3x, default 2x) and no anti-aliasing.
 - **Pixel-art textures** generated in code:
   - Big mossy stone blocks with bronze trim, sooty brick, rusty riveted metal panels, metal floor grating, tech panels with amber lights.
   - Dark wood beams, metal-banded crates, rock, and a glowing rune stone.
@@ -137,7 +137,7 @@ STRAFE looks like a mid-90s software-rendered shooter in the spirit of Quake: da
 - **Two-layer scrolling cloud sky**, very low ambient light, no sun shadows, dark distance haze.
 - **Status bar** at the bottom with a pixel-art face that gets bloodier as you get hurt, big gold numbers, a **weapon row** showing which guns you own and how much ammo each has left, and **obituaries** in the corner ("Ziggy ate both barrels of Fragbot"). A meter under the crosshair fills while you charge the Impact Hammer.
 
-Toggle the palette and pixel filter under *Settings → Retro filter* (or the Esc menu) and pick a pixel size.
+The look is always on; pick how chunky the pixels are under *Settings → Pixel size* (or in the Esc menu).
 
 ![Textures](docs/textures.png)
 

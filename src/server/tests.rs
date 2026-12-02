@@ -914,3 +914,71 @@ fn matches_are_recorded_as_demos() {
     assert!(recs.iter().any(|r| matches!(r, DemoRecord::Event { event: GameEvent::Shot { .. } | GameEvent::Launch { .. }, .. })), "shots recorded");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bots_bunnyhop_to_get_around() {
+    // A lone bot traveling should go faster than running speed by hopping.
+    let mut server = quiet_server(ServerConfig { bot_skill: 0.8, ..Default::default() });
+    server.set_bot_count(1);
+    let max = server.cfg.move_cfg.max_speed;
+    let (mut fast, mut total) = (0, 0);
+    for _ in 0..TICK_RATE * 30 {
+        server.tick();
+        let p = &server.players[0];
+        if p.state.alive {
+            total += 1;
+            if p.state.mv.horizontal_speed() > max * 1.05 {
+                fast += 1;
+            }
+        }
+    }
+    assert!(fast * 5 > total, "faster than running {fast} of {total} ticks");
+}
+
+#[test]
+fn hurt_bots_go_for_health_and_turn_on_attackers() {
+    let mut server = duel();
+    let bot_idx = 1;
+    server.players[bot_idx].bot = Some(super::bots::Bot::new(7, 0.8));
+    server.players[bot_idx].state.health = 20;
+    let start = server.players[bot_idx].state.mv.pos;
+    let health: Vec<Vec3> = server.map.items.iter().filter(|it| it.kind == ItemKind::Health || it.kind == ItemKind::Mega).map(|it| it.pos).collect();
+    let nearest = |p: Vec3| health.iter().map(|h| h.distance(p)).fold(f32::INFINITY, f32::min);
+    for _ in 0..TICK_RATE * 4 {
+        server.tick();
+    }
+    let now = server.players[bot_idx].state.mv.pos;
+    assert!(nearest(now) < nearest(start) - 3.0 || server.players[bot_idx].state.health > 20, "hurt bot didn't head for health");
+    // Shot from behind a wall: it turns toward the shooter's position.
+    let mut bot = super::bots::Bot::new(3, 0.8);
+    bot.on_hurt(9, Vec3::new(10.0, 0.0, 0.0));
+    let me = crate::shared::player::PlayerState { alive: true, health: 100, mv: MoveState { pos: Vec3::ZERO, ..Default::default() }, ..Default::default() };
+    let mut cmd = Default::default();
+    for _ in 0..40 {
+        cmd = bot.think(1, crate::shared::rules::Team::None, &me, &[], &server.map, &server.cfg.move_cfg, &[]);
+    }
+    let cmd: UserCmd = cmd;
+    let facing = crate::shared::weapons::view_dir(cmd.yaw, 0.0);
+    assert!(facing.dot(Vec3::X) > 0.7, "should face the attacker, facing {facing}");
+}
+
+#[test]
+#[ignore = "benchmark: cargo test --release bot_match_stats -- --ignored --nocapture"]
+fn bot_match_stats() {
+    for map in ["arena", "foundry"] {
+        let mut server = quiet_server(ServerConfig { map_source: crate::shared::map::map_source(map).unwrap(), bots: 8, bot_skill: 0.5, ..Default::default() });
+        server.set_bot_count(8);
+        let (mut fast, mut alive) = (0u64, 0u64);
+        for _ in 0..TICK_RATE * 120 {
+            server.tick();
+            for p in &server.players {
+                if p.state.alive {
+                    alive += 1;
+                    fast += (p.state.mv.horizontal_speed() > server.cfg.move_cfg.max_speed * 1.05) as u64;
+                }
+            }
+        }
+        let kills: u32 = server.players.iter().map(|p| p.kills as u32).sum();
+        println!("{map}: {kills} kills in 2 min, {:.0}% of the time faster than running", fast as f64 * 100.0 / alive as f64);
+    }
+}

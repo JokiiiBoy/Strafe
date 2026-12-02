@@ -774,12 +774,21 @@ impl Server {
         let seen: Vec<bots::Seen> = self
             .players
             .iter()
-            .map(|p| bots::Seen { id: p.id, pos: p.state.mv.pos, ducked: p.state.mv.ducked, alive: p.state.alive, team: p.team })
+            .map(|p| bots::Seen {
+                id: p.id,
+                pos: p.state.mv.pos,
+                vel: p.state.mv.vel,
+                health: p.state.health + p.state.armor / 2,
+                ducked: p.state.mv.ducked,
+                alive: p.state.alive,
+                team: p.team,
+            })
             .collect();
+        let items_up: Vec<bool> = (0..self.map.items.len()).map(|k| self.items[k] <= 0.0 && self.item_active(k)).collect();
         for i in 0..self.players.len() {
             let Some(mut bot) = self.players[i].bot.take() else { continue };
             let p = &self.players[i];
-            let mut cmd = bot.think(p.id, p.team, &p.state, &seen, &self.map, &self.cfg.move_cfg);
+            let mut cmd = bot.think(p.id, p.team, &p.state, &seen, &self.map, &self.cfg.move_cfg, &items_up);
             cmd.view_tick = self.tick as f32;
             self.players[i].bot = Some(bot);
             self.process_cmd(i, cmd);
@@ -1497,9 +1506,8 @@ impl Server {
     fn fire(&mut self, shooter: usize, shot: Shot, view_tick: f32) {
         let def = shot.weapon.def();
         if shot.alt {
-            match def.alt {
-                AltMode::Projectiles { kind, count, spread, fan, .. } => self.launch(shooter, &shot, kind, count, spread, fan),
-                _ => {}
+            if let AltMode::Projectiles { kind, count, spread, fan, .. } = def.alt {
+                self.launch(shooter, &shot, kind, count, spread, fan);
             }
             return;
         }
@@ -1540,6 +1548,10 @@ impl Server {
             return false;
         }
         let damage = self.players[v].state.take_damage(damage);
+        let from = self.players[shooter].state.mv.pos;
+        if let Some(bot) = &mut self.players[v].bot {
+            bot.on_hurt(shooter_id, from);
+        }
         self.push_event(GameEvent::Hit { shooter: shooter_id, victim: victim_id, damage: damage as u16, headshot });
         if self.players[v].state.health <= 0 {
             self.kill(shooter, v, weapon, scoped, headshot, dist, extra);
@@ -1849,6 +1861,11 @@ impl Server {
                 continue;
             }
             let damage = self.players[j].state.take_damage(damage);
+            if !is_owner {
+                if let Some(bot) = &mut self.players[j].bot {
+                    bot.on_hurt(owner, pos);
+                }
+            }
             self.push_event(GameEvent::Hit { shooter: owner, victim: id, damage: damage as u16, headshot: false });
             if self.players[j].state.health > 0 {
                 continue;

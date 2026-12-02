@@ -1915,7 +1915,7 @@ impl ClientGame {
         let s = g.s;
         let size = g.size();
         g.ui.rect(0.0, 0.0, size.x, size.y, [0.0, 0.0, 0.0, 0.5]);
-        let (pw, ph) = (440.0 * s, 650.0 * s);
+        let (pw, ph) = (440.0 * s, 606.0 * s);
         let (x, y0) = (size.x * 0.5 - pw * 0.5, size.y * 0.5 - ph * 0.5);
         g.panel(x, y0, pw, ph);
         let ix = x + 24.0 * s;
@@ -1942,7 +1942,7 @@ impl ClientGame {
         if menu::settings_steppers(&mut g, ix, y, iw, &mut self.settings) {
             self.settings.save();
         }
-        y += 318.0 * s;
+        y += 274.0 * s;
         let label = if self.hosted.is_some() { "END GAME" } else { "DISCONNECT" };
         if g.button(ix, y, iw, 38.0 * s, label) {
             leave = true;

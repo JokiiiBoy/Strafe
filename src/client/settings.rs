@@ -26,9 +26,8 @@ pub struct Settings {
     pub host_map: String,
     /// Mods to host with: "none", a folder in mods/, or "all".
     pub host_mods: String,
-    /// Old-school filter: low resolution, limited palette, dithering.
-    pub retro: bool,
-    /// Size of one "pixel" in screen pixels when the filter is on.
+    /// Size of one "pixel" in screen pixels for the old-school look (1-3).
+    /// The look itself (palette, chunky pixels) is always on.
     pub pixel_size: u32,
 }
 
@@ -50,8 +49,7 @@ impl Default for Settings {
             host_password: String::new(),
             host_map: "arena".into(),
             host_mods: "none".into(),
-            retro: true,
-            pixel_size: 3,
+            pixel_size: 2,
         }
     }
 }
@@ -59,12 +57,9 @@ impl Default for Settings {
 impl Settings {
     /// Post-processing for the current settings.
     pub fn post(&self) -> rust_engine::renderer::PostSettings {
-        if self.retro {
-            // 256-color palette, no dithering, chunky pixels: mid-90s software rendering.
-            rust_engine::renderer::PostSettings { pixel_size: self.pixel_size, color_levels: 0, dither: 0.0, vignette: 0.35, scanlines: 0.0, palette: true }
-        } else {
-            rust_engine::renderer::PostSettings::default()
-        }
+        // Always the old-school look: a 256-color palette and slightly chunky
+        // pixels, kept gentle so it reads well.
+        rust_engine::renderer::PostSettings { pixel_size: self.pixel_size.clamp(1, 3), color_levels: 0, dither: 0.0, vignette: 0.2, scanlines: 0.0, palette: true }
     }
 
     fn path() -> Option<PathBuf> {
@@ -77,6 +72,7 @@ impl Settings {
     pub fn load() -> Self {
         let mut s = Self::default();
         let Some(text) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) else { return s };
+        let (mut pixel, mut gfx) = (None, 0u32);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -96,10 +92,14 @@ impl Settings {
                 "host_password" => s.host_password = v.to_string(),
                 "host_map" => s.host_map = v.to_string(),
                 "host_mods" => s.host_mods = v.to_string(),
-                "retro" => s.retro = v != "0" && v != "false",
-                "pixel_size" => s.pixel_size = v.parse::<u32>().unwrap_or(s.pixel_size).clamp(1, 6),
+                "pixel_size" => pixel = v.parse::<u32>().ok(),
+                "gfx" => gfx = v.parse::<u32>().unwrap_or(0),
                 _ => {}
             }
+        }
+        // Settings from before the gentler look (gfx 2) start at the new default.
+        if let Some(p) = pixel.filter(|_| gfx >= 2) {
+            s.pixel_size = p.clamp(1, 3);
         }
         s
     }
@@ -110,7 +110,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmaster={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nhost_mods={}\nretro={}\npixel_size={}\n",
+            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmaster={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nhost_mods={}\ngfx=2\npixel_size={}\n",
             self.name,
             self.sensitivity,
             self.fov,
@@ -126,7 +126,6 @@ impl Settings {
             self.host_password,
             self.host_map,
             self.host_mods,
-            self.retro as u8,
             self.pixel_size
         );
         let _ = std::fs::write(path, text);
@@ -136,5 +135,19 @@ impl Settings {
         self.recent.retain(|a| a != addr);
         self.recent.insert(0, addr.to_string());
         self.recent.truncate(8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn look_is_always_on_and_gentle() {
+        let s = Settings::default();
+        let p = s.post();
+        assert!(p.palette && p.pixel_size == 2);
+        let big = Settings { pixel_size: 6, ..Settings::default() };
+        assert_eq!(big.post().pixel_size, 3, "never chunkier than 3x");
     }
 }
