@@ -965,7 +965,7 @@ fn hurt_bots_go_for_health_and_turn_on_attackers() {
 #[test]
 #[ignore = "benchmark: cargo test --release bot_match_stats -- --ignored --nocapture"]
 fn bot_match_stats() {
-    for map in ["arena", "foundry"] {
+    for map in ["arena", "foundry", "skyway", "rampage"] {
         let mut server = quiet_server(ServerConfig { map_source: crate::shared::map::map_source(map).unwrap(), bots: 8, bot_skill: 0.5, ..Default::default() });
         server.set_bot_count(8);
         let (mut fast, mut alive) = (0u64, 0u64);
@@ -979,6 +979,41 @@ fn bot_match_stats() {
             }
         }
         let kills: u32 = server.players.iter().map(|p| p.kills as u32).sum();
-        println!("{map}: {kills} kills in 2 min, {:.0}% of the time faster than running", fast as f64 * 100.0 / alive as f64);
+        let deaths: u32 = server.players.iter().map(|p| p.deaths as u32).sum();
+        println!("{map}: {kills} kills, {} world deaths in 2 min, {:.0}% of the time faster than running", deaths.saturating_sub(kills), fast as f64 * 100.0 / alive as f64);
     }
+}
+
+#[test]
+fn every_jump_pad_lands_somewhere_safe() {
+    use crate::shared::map::{Map, BUILTIN_MAPS};
+    use crate::shared::player::{simulate, PlayerState, UserCmd};
+    let cfg = MoveConfig::default();
+    for (name, src) in BUILTIN_MAPS {
+        let map = Map::parse(src).unwrap();
+        for pad in &map.pads {
+            let start = Vec3::new((pad.min.x + pad.max.x) * 0.5, pad.min.y, (pad.min.z + pad.max.z) * 0.5);
+            let mut ps = PlayerState { alive: true, mv: MoveState { pos: start, ..Default::default() }, ..Default::default() };
+            let mut launched = false;
+            for seq in 1..=TICK_RATE * 4 {
+                let ev = simulate(1, &mut ps, &UserCmd { seq, ..Default::default() }, &cfg, &map, TICK_DT);
+                launched |= ev.pad;
+                if launched && seq > 20 && ps.mv.on_ground {
+                    break;
+                }
+            }
+            let p = ps.mv.pos;
+            assert!(launched && ps.mv.on_ground, "{name}: pad at {start} never landed (at {p})");
+            assert!(p.y > map.kill_y + 5.0, "{name}: pad at {start} throws you into the void ({p})");
+            assert!(!map.in_lava(p), "{name}: pad at {start} lands in lava");
+            let on_pad = map.pads.iter().any(|q| p.x > q.min.x - 0.4 && p.x < q.max.x + 0.4 && p.z > q.min.z - 0.4 && p.z < q.max.z + 0.4 && (p.y - q.min.y).abs() < 1.0);
+            assert!(!on_pad, "{name}: pad at {start} lands on another pad at {p}");
+            assert!(p.distance(start) > 3.0, "{name}: pad at {start} goes nowhere");
+            if *name == "rampage" {
+                assert!(p.y > 4.5, "rampage: deck pad at {start} lands at {p}, not on the deck");
+            }
+        }
+    }
+    let rampage = Map::parse(&crate::shared::map::map_source("rampage").unwrap()).unwrap();
+    assert_eq!(rampage.pads.len(), 2);
 }

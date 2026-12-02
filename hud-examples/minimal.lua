@@ -22,5 +22,5 @@ hud.on("draw", function(v, ui)
     bar(v.weapon, v.ammo, 150, 0.4, 0.7, 1)
     -- Speed, big and centered under the crosshair; green when fast.
     local fast = v.speed > 400
-    ui.text(w / 2 - 30, h / 2 + 60, 22, string.format("%d", v.speed), fast and 0.4 or 1, 1, fast and 0.5 or 1, 0.9)
+    ui.text(w / 2 - 30, h / 2 + 60, 22, string.format("%d", math.floor(v.speed)), fast and 0.4 or 1, 1, fast and 0.5 or 1, 0.9)
 end)

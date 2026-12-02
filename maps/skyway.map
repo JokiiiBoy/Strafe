@@ -1,0 +1,164 @@
+# Skyway: floating islands over the void. Jump pads link them; the outer
+# ring is a loop of surf ridges for the brave. Fall off and you're dead,
+# so knockback (rockets, shotgun, hammer) wins fights here.
+name Skyway
+sun -0.35 -1 -0.25
+ambient 0.42
+sunlight 1.1
+sky q_sky
+fog 0.10 0.08 0.14 0.004
+killz -15
+
+# ---- center island with a raised plinth ----
+tex q_floor 2
+box -10 -3 -10  10 0 10
+tex q_rock 3
+box -8 -8 -8  8 -3 8
+tex q_trim 1
+box -10 -0.6 -10  10 -0.2 -9.8
+box -10 -0.6 9.8  10 -0.2 10
+tex q_rune 2
+glow 0.25
+box -2.5 0 -2.5  2.5 1 2.5
+glow 0
+tex q_crate 1.2
+box -7 0 -7  -5.8 1.2 -5.8
+box 5.8 0 5.8  7 1.2 7
+box 5.8 0 -7  7 2.4 -5.8
+box -7 0 5.8  -5.8 2.4 7
+# ---- outer islands ----
+tex q_floor 2
+box 33 -3 -7  47 0 7
+tex q_rock 3
+box 35 -8 -5  45 -3 5
+tex q_trim 1
+box 33 -0.6 -7  47 -0.2 -6.8
+box 33 -0.6 6.8  47 -0.2 7
+tex q_floor 2
+box -47 -3 -7  -33 0 7
+tex q_rock 3
+box -45 -8 -5  -35 -3 5
+tex q_trim 1
+box -47 -0.6 -7  -33 -0.2 -6.8
+box -47 -0.6 6.8  -33 -0.2 7
+tex q_floor 2
+box -7 -3 33  7 0 47
+tex q_rock 3
+box -5 -8 35  5 -3 45
+tex q_trim 1
+box -7 -0.6 33  7 -0.2 33.2
+box -7 -0.6 46.8  7 -0.2 47
+tex q_floor 2
+box -7 -3 -47  7 0 -33
+tex q_rock 3
+box -5 -8 -45  5 -3 -35
+tex q_trim 1
+box -7 -0.6 -47  7 -0.2 -46.8
+box -7 -0.6 -33.2  7 -0.2 -33
+tex q_stone 2
+box 44 0 -3  45 2.2 3
+box -45 0 -3  -44 2.2 3
+box -3 0 44  3 2.2 45
+box -3 0 -45  3 2.2 -44
+# ---- corner platforms ----
+tex q_tech 2
+box 35 -3 35  45 0 45
+tex q_rock 3
+box 37 -8 37  43 -3 43
+tex q_trim 1
+box 35 -0.6 35  45 -0.2 35.2
+box 35 -0.6 44.8  45 -0.2 45
+tex q_tech 2
+box -45 -3 35  -35 0 45
+tex q_rock 3
+box -43 -8 37  -37 -3 43
+tex q_trim 1
+box -45 -0.6 35  -35 -0.2 35.2
+box -45 -0.6 44.8  -35 -0.2 45
+tex q_tech 2
+box -45 -3 -45  -35 0 -35
+tex q_rock 3
+box -43 -8 -43  -37 -3 -37
+tex q_trim 1
+box -45 -0.6 -45  -35 -0.2 -44.8
+box -45 -0.6 -35.2  -35 -0.2 -35
+tex q_tech 2
+box 35 -3 -45  45 0 -35
+tex q_rock 3
+box 37 -8 -43  43 -3 -37
+tex q_trim 1
+box 35 -0.6 -45  45 -0.2 -44.8
+box 35 -0.6 -35.2  45 -0.2 -35
+# ---- surf ring: ridges between outer islands and corners (top 2.5 m up) ----
+tex q_metal 2
+ridge 36 -6 7    44 2.5 35   z
+ridge 36 -6 -35  44 2.5 -7   z
+ridge -44 -6 7  -36 2.5 35   z
+ridge -44 -6 -35 -36 2.5 -7  z
+ridge 7 -6 36    35 2.5 44   x
+ridge -35 -6 36  -7 2.5 44   x
+ridge 7 -6 -44   35 2.5 -36  x
+ridge -35 -6 -44 -7 2.5 -36  x
+
+# ---- jump pads: center out, outer back and on to a corner, corners back ----
+jumppad 7.4 0 2.4  8.6 0.3 3.6   24 12 0
+jumppad -3.6 0 7.4  -2.4 0.3 8.6   0 12 24
+jumppad -8.6 0 -3.6  -7.4 0.3 -2.4   -24 12 0
+jumppad 2.4 0 -8.6  3.6 0.3 -7.4   0 12 -24
+jumppad 35.4 0 -3.6  36.6 0.3 -2.4   -24 12 0
+jumppad 45.6 0 4.4  46.800000000000004 0.3 5.6   -3.5 14 28
+jumppad 2.4 0 35.4  3.6 0.3 36.6   0 12 -24
+jumppad -5.6 0 45.6  -4.4 0.3 46.800000000000004   -28 14 -3.5
+jumppad -36.6 0 2.4  -35.4 0.3 3.6   24 12 0
+jumppad -46.800000000000004 0 -5.6  -45.6 0.3 -4.4   3.5 14 -28
+jumppad -3.6 0 -36.6  -2.4 0.3 -35.4   0 12 24
+jumppad 4.4 0 -46.800000000000004  5.6 0.3 -45.6   28 14 3.5
+jumppad 39.4 0 39.4  40.6 0.3 40.6   -21.6 16 -21.6
+jumppad -40.6 0 39.4  -39.4 0.3 40.6   21.6 16 -21.6
+jumppad -40.6 0 -40.6  -39.4 0.3 -39.4   21.6 16 21.6
+jumppad 39.4 0 -40.6  40.6 0.3 -39.4   -21.6 16 21.6
+# ---- light ----
+light 0 5 0      1.0 0.6 0.3  14 14 2
+light 40 4 0     0.4 0.7 1.0  10 12 0
+light -40 4 0    0.4 0.7 1.0  10 12 0
+light 0 4 40     0.4 0.7 1.0  10 12 0
+light 0 4 -40    0.4 0.7 1.0  10 12 0
+light 40 4 40    0.4 1.0 0.5  8 10 0
+light -40 4 40   0.4 1.0 0.5  8 10 0
+light -40 4 -40  0.4 1.0 0.5  8 10 0
+light 40 4 -40   0.4 1.0 0.5  8 10 0
+
+# ---- pickups ----
+item rocket     0 1 0
+item shotgun   42 0 -5
+item flak     -42 0 5
+item rail       5 0 42
+item lightning -5 0 -42
+item shock     40 0 40
+item grenade  -40 0 -40
+item mega     -40 0 40
+item heavyarmor 40 0 -40
+item health     6 0 -4
+item health    -6 0 4
+item health    44 0 4
+item health   -44 0 -4
+item armor      0 0 41
+item armor      0 0 -41
+
+# ---- spawns ----
+spawn  6 0 0   -90
+spawn -6 0 0    90
+spawn  0 0 6    0
+spawn  0 0 -6  180
+spawn 40 0 -1  -90
+spawn -40 0 1   90
+spawn 1 0 40    0
+spawn -1 0 -40 180
+spawn 6 0 -2 -90 red
+spawn 6 0 2 -90 red
+spawn 8 0 0 -90 red
+spawn 40 0 -1 -90 red
+spawn -6 0 2 90 blue
+spawn -6 0 -2 90 blue
+spawn -8 0 0 90 blue
+spawn -40 0 1 90 blue

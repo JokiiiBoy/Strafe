@@ -823,8 +823,9 @@ impl ClientGame {
             GameEvent::Banner { text } => self.hud.banner = Some((text, 3.5)),
             GameEvent::Died { victim, cause } => {
                 let name = self.name_of(victim);
+                let phrase = death_phrase(&cause);
                 if victim == self.my_id {
-                    self.hud.killed_by = Some(format!("You burned in the {cause}"));
+                    self.hud.killed_by = Some(format!("You {phrase}"));
                 }
                 let color = self.color_of(victim);
                 self.hud.feed.push(KillFeedEntry {
@@ -836,7 +837,7 @@ impl ClientGame {
                     victim_color: color,
                     weapon: WeaponKind::Hammer,
                     tricks: 0,
-                    info: Some(format!("burned in the {cause}")),
+                    info: Some(phrase),
                     age: 0.0,
                 });
             }
@@ -2136,4 +2137,16 @@ fn play_world(ctx: &mut Context, map: Option<&Map>, sound: &Sound, pos: Vec3, vo
     let back = (cam - pos).normalize_or_zero() * 0.3;
     let blocked = map.is_some_and(|m| pos.distance(cam) > 0.5 && m.world.trace_ray(cam, pos + back).hit());
     ctx.audio.play_at_muffled(sound, pos, volume, if blocked { 0.85 } else { 0.0 });
+}
+
+/// How a death without a killer reads ("Ziggy fell into the void").
+fn death_phrase(cause: &str) -> String {
+    match cause {
+        "lava" => "burned in the lava".into(),
+        "void" => "fell into the void".into(),
+        "blast of their own rocket" => "blew themselves up".into(),
+        "explosion" => "was caught in an explosion".into(),
+        "flak" => "was shredded by flak".into(),
+        other => format!("died ({other})"),
+    }
 }

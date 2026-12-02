@@ -251,6 +251,7 @@ A kill is worth 100 points, plus a bonus for every trick (tricks stack):
 | QUICKSCOPE | railgun kill within 0.4 s of zooming | +75 |
 | MIDAIR | your victim is in the air | +75 |
 | SPEEDY | moving faster than 1.5× run speed | +75 |
+| SENT FLYING | knock someone into the void or lava (they die within 4 s of your hit) | +100 |
 | HEADSHOT / LONGSHOT (35 m+) | | +50 each |
 
 Winning a round gives the whole team +50.
@@ -294,8 +295,10 @@ Test bad connections with `--lag 100 --loss 5`.
 |---|---|
 | **Arena** (default) | big open stone arena: rune tower, sniper nest, catwalk, surf ridge, lava pit, a jump pad up to the catwalk and a teleporter from the east wall to the sniper nest |
 | **Foundry** | compact and vertical: a lava channel with two bridges, jump pads up to the furnace (heavy armor on top), railgun and rocket balconies, and teleporters linking opposite corners |
+| **Skyway** | floating islands over the void, linked by jump pads, with a ring of surf ridges around the outside. Fall off and you die, so knocking people off with rockets, the shotgun or the hammer is a kill (**SENT FLYING**) |
+| **Rampage** | a movement playground: a halfpipe in the middle, surf walls along both sides, launch ramps, a bunnyhop lane of low hurdles, jump pads up to two sniper decks and teleporters in every corner |
 
-Pick one in *Host game*, with `--map foundry`, or set a rotation (`maps arena,foundry` in `server.cfg`, or `--maps arena,foundry`) to switch map after every match. Bots know to cross lava on the bridges.
+Pick one in *Host game*, with `--map skyway`, or set a rotation (`maps arena,foundry,skyway,rampage` in `server.cfg`, or `--maps ...`) to switch map after every match. Bots cross lava on bridges, use jump pads to get between islands and won't walk off ledges.
 
 ## Making maps
 
@@ -313,6 +316,7 @@ glow 0.25                        # self-lit brushes (0 = off)
 torch -39.6 3 0 1                # wall torch with flicker style 1
 lava 24 -1 -24  36 -0.4 -12      # lava volume: glows and burns
 jumppad -24.6 0 -33.6  -23.4 0.3 -32.4   0 12 -7   # touch the box: launched with this velocity
+killz -15                        # falling below this height kills (default: 25 m under the map)
 teleport 39 0 -1.2  39.9 2.8 1.2   -35 4.05 5 90    # touch the box: arrive at x y z facing yaw
 ambient 0.26                     # environment: ambient / sunlight / sky q_sky / fog r g b density
 spawn 8 0 24 -18                 # spawn for any mode

@@ -167,8 +167,11 @@ pub mod tricks {
     pub const TELEFRAG: u16 = 2048;
     pub const COMBO: u16 = 4096;
     pub const DIRECT: u16 = 8192;
+    /// Knocked into the void or lava.
+    pub const SENT_FLYING: u16 = 16384;
 
-    pub const ALL: [(u16, &str, i32); 14] = [
+    pub const ALL: [(u16, &str, i32); 15] = [
+        (SENT_FLYING, "SENT FLYING", 100),
         (TELEFRAG, "TELEFRAG", 300),
         (COMBO, "SHOCK COMBO", 150),
         (DIRECT, "DIRECT HIT", 75),

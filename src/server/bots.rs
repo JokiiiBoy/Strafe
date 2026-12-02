@@ -121,6 +121,14 @@ pub fn lava_detour(map: &Map, from: Vec3, to: Vec3) -> Option<[Vec3; 2]> {
     None
 }
 
+/// Is there floor (not lava, not the void) under this point within a short drop?
+pub fn safe_ground(map: &Map, at: Vec3) -> bool {
+    let top = at + Vec3::Y * 0.5;
+    let tr = map.world.trace_ray(top, top - Vec3::Y * 6.0);
+    // Walkable floor only: bots can't surf, so a steep slope over the void counts as a drop.
+    tr.hit() && tr.normal.y > 0.7 && !map.in_lava(tr.end + Vec3::Y * 0.02) && tr.end.y > map.kill_y
+}
+
 fn angles_to(d: Vec3) -> (f32, f32) {
     let horiz = Vec2::new(d.x, d.z).length();
     (d.x.atan2(-d.z), d.y.atan2(horiz))
@@ -535,6 +543,44 @@ impl Bot {
 
         cmd.yaw = self.yaw;
         cmd.pitch = self.pitch.clamp(-1.5, 1.5);
+        // Never walk, strafe or hop off a ledge into the void or lava.
+        let (fwd, right) = crate::shared::movement::flat_axes(cmd.yaw);
+        let flat_vel = Vec3::new(me.mv.vel.x, 0.0, me.mv.vel.z);
+        if me.mv.on_ground && flat_vel.length() > 1.0 && !safe_ground(map, me.mv.pos + flat_vel * 0.45) {
+            // Momentum is carrying us over an edge: brake against it.
+            let back = -flat_vel.normalize();
+            cmd.forward = back.dot(fwd).round() as i8;
+            cmd.side = back.dot(right).round() as i8;
+            cmd.buttons &= !buttons::JUMP;
+        } else if me.mv.on_ground && (cmd.forward != 0 || cmd.side != 0) {
+            let dir = (fwd * cmd.forward as f32 + right * cmd.side as f32).normalize_or_zero();
+            // Jumps carry you further than steps.
+            let reach = if cmd.buttons & buttons::JUMP != 0 { 1.2 + me.mv.horizontal_speed().max(4.0) * 0.6 } else { 0.8 + me.mv.horizontal_speed() * 0.25 };
+            if !safe_ground(map, me.mv.pos + dir * reach) {
+                if self.enemy.is_some() {
+                    self.strafe = -self.strafe;
+                    cmd.side = 0;
+                    cmd.forward = 0;
+                } else {
+                    cmd.forward = 0;
+                    cmd.side = 0;
+                    if let Some(k) = self.item_goal.take() {
+                        self.unreachable.push((k, 30.0));
+                    }
+                    self.target = Vec3::ZERO; // pick another destination next tick
+                    self.last_seen = None;
+                    self.waypoints.clear();
+                    // A gap: maybe a jump pad gets us across.
+                    if !map.pads.is_empty() && self.rand() < 0.6 {
+                        let k = (self.rand() * map.pads.len() as f32) as usize % map.pads.len();
+                        let pad = map.pads[k];
+                        self.target = Vec3::new((pad.min.x + pad.max.x) * 0.5, pad.min.y, (pad.min.z + pad.max.z) * 0.5);
+                        self.target_time = 0.0;
+                    }
+                }
+                cmd.buttons &= !buttons::JUMP;
+            }
+        }
         cmd
     }
 }

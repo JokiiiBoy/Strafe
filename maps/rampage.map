@@ -1,0 +1,153 @@
+# Rampage: a movement playground. A halfpipe in the middle, surf walls
+# along both long sides, launch ramps, jump pads up to two sniper decks,
+# a bunnyhop lane of low hurdles and teleporters linking the corners.
+name Rampage
+sun -0.4 -1 -0.3
+ambient 0.4
+sunlight 0.9
+sky q_sky
+fog 0.06 0.05 0.05 0.006
+
+# ---- floor and walls ----
+tex q_floor 2
+color 1 1 1
+box -42 -1 -32   42 0 32
+tex q_stone 4
+box -43 0 -33  -42 12 33
+box  42 0 -33   43 12 33
+box -42 0 -33   42 12 -32
+box -42 0  32   42 12  33
+tex q_trim 1
+box -42 4 -32  -41.8 4.4 32
+box 41.8 4 -32  42 4.4 32
+
+# ---- halfpipe: two steep (54 degree) walls facing each other ----
+tex q_metal 2
+ramp -17 0 -8   -12 7 8   -x
+ramp  12 0 -8    17 7 8   +x
+tex q_tech 1
+box -17 7 -8  -16 7.4 8
+box  16 7 -8   17 7.4 8
+
+# ---- surf walls along the long sides (ride them end to end) ----
+tex q_metal 2
+ridge -30 0 23   30 6.5 32   x
+ridge -30 0 -32  30 6.5 -23  x
+
+# ---- sniper decks at both ends, reached by jump pads ----
+tex q_brick 2
+box  35 0 -14   42 5 14
+box -42 0 -14  -35 5 14
+tex q_wood 2
+box  35 5 -14   35.3 6.2 -6
+box  35 5   6   35.3 6.2 14
+box -35.3 5 -14  -35 6.2 -6
+box -35.3 5   6  -35 6.2 14
+jumppad  30.4 0 -0.6   31.6 0.3 0.6   7 16 0
+jumppad -31.6 0 -0.6  -30.4 0.3 0.6  -7 16 0
+
+# ---- launch ramps into the halfpipe ----
+tex q_metal 1.5
+ramp  21 0 -14   27 2.2 -10  -x
+ramp -27 0  10  -21 2.2  14  +x
+
+# ---- bunnyhop lane: low hurdles you can hop over at speed ----
+tex q_tech 1
+box -24 0 -19.5  -23.6 0.5 -15.5
+box -16 0 -19.5  -15.6 0.5 -15.5
+box  -8 0 -19.5   -7.6 0.5 -15.5
+box   0 0 -19.5    0.4 0.5 -15.5
+box   8 0 -19.5    8.4 0.5 -15.5
+box  16 0 -19.5   16.4 0.5 -15.5
+box -24 0  15.5  -23.6 0.5  19.5
+box -16 0  15.5  -15.6 0.5  19.5
+box  -8 0  15.5   -7.6 0.5  19.5
+box   0 0  15.5    0.4 0.5  19.5
+box   8 0  15.5    8.4 0.5  19.5
+box  16 0  15.5   16.4 0.5  19.5
+
+# ---- cover ----
+tex q_crate 1.2
+box  -4 0 -3   -1.6 2.4 -0.6
+box   1.6 0 0.6   4 2.4 3
+box  24 0  6   26.4 2.4 8.4
+box -26.4 0 -8.4  -24 2.4 -6
+box  30 0 18   31.2 1.2 19.2
+box -31.2 0 -19.2  -30 1.2 -18
+
+# ---- teleporters in the corners: north-east <-> south-west, north-west <-> south-east ----
+tex q_trim 1
+box 39 0 -31.6   39.4 2.8 -29
+box 41.6 0 -31.6 42 2.8 -29
+box 39 2.8 -31.6  42 3.2 -29
+teleport 39.4 0 -31.6   41.6 2.8 -31.2   -37 0.05 27 0
+box -39.4 0 29   -39 2.8 31.6
+box -42 0 29     -41.6 2.8 31.6
+box -42 2.8 29   -39 3.2 31.6
+teleport -41.6 0 31.2   -39.4 2.8 31.6   37 0.05 -27 180
+box -42 0 -31.6  -41.6 2.8 -29
+box -39.4 0 -31.6  -39 2.8 -29
+box -42 2.8 -31.6  -39 3.2 -29
+teleport -41.6 0 -31.6   -39.4 2.8 -31.2   37 0.05 27 0
+box 41.6 0 29   42 2.8 31.6
+box 39 0 29     39.4 2.8 31.6
+box 39 2.8 29   42 3.2 31.6
+teleport 39.4 0 31.2   41.6 2.8 31.6   -37 0.05 -27 180
+
+# ---- light ----
+torch -41.6 3 -20 1
+torch -41.6 3  20 6
+torch  41.6 3 -20 6
+torch  41.6 3  20 1
+torch -20 3 -31.6 1
+torch  20 3 -31.6 6
+torch -20 3  31.6 6
+torch  20 3  31.6 1
+torch 0 3 -31.6 3
+torch 0 3  31.6 3
+light 0 8 0      1.0 0.65 0.35  14 16 0
+light 38 8 0     0.4 0.7 1.0  10 12 0
+light -38 8 0    0.4 0.7 1.0  10 12 0
+light 40 2 -30   0.6 0.4 1.0  6 6 0
+light -40 2 30   0.6 0.4 1.0  6 6 0
+light -40 2 -30  0.6 0.4 1.0  6 6 0
+light 40 2 30    0.6 0.4 1.0  6 6 0
+
+# ---- pickups ----
+item rail       39 5 0
+item rocket    -39 5 0
+item shock       0 0 0
+item shotgun    -12 0 -21.5
+item flak        12 0 21.5
+item lightning  20 0 0
+item grenade   -20 0 0
+item mega        0 0 -21.5
+item heavyarmor  0 0 21.5
+item health     28 0 -20
+item health    -28 0 20
+item health     28 0 20
+item health    -28 0 -20
+item armor      38 5 10
+item armor     -38 5 -10
+
+# ---- spawns ----
+spawn  25 0 -2  -90
+spawn -25 0  2   90
+spawn  10 0 -12  180
+spawn -10 0 12    0
+spawn  33 0 -20 -90
+spawn -33 0 20   90
+spawn  6 0 12     0
+spawn -6 0 -12  180
+spawn 38 5 -4   -90
+spawn -38 5 4    90
+spawn -25 0 -2  90 red
+spawn -25 0 2   90 red
+spawn -22 0 0   90 red
+spawn -33 0 20  90 red
+spawn -38 5 4   90 red
+spawn 25 0 -2  -90 blue
+spawn 25 0 2   -90 blue
+spawn 22 0 0   -90 blue
+spawn 33 0 -20 -90 blue
+spawn 38 5 -4  -90 blue

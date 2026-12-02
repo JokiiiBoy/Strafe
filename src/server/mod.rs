@@ -85,6 +85,9 @@ struct Player {
     last_kill: u32,
     /// Kills since this player last died.
     spree: u16,
+    /// Who last hurt or knocked us, with what, and when (tick): falling into
+    /// the void or lava soon after counts as their kill.
+    last_hit: Option<(u8, WeaponKind, u32)>,
     /// Mod content chunks this player may still request this tick.
     download_budget: u16,
     /// Commands this player may still run (one per tick: no speedhacks).
@@ -506,6 +509,17 @@ impl Server {
 
     /// Kill a player without a killer (lava, own rocket, plugins).
     fn world_death(&mut self, j: usize, cause: &str) {
+        // Knocked in by someone in the last 4 seconds: that's their kill.
+        if matches!(cause, "void" | "lava") {
+            if let Some((by, weapon, at)) = self.players[j].last_hit.take() {
+                let recent = self.tick.saturating_sub(at) <= TICK_RATE * 4;
+                if let Some(k) = self.players.iter().position(|p| p.id == by).filter(|&k| recent && k != j) {
+                    let dist = self.players[k].state.mv.pos.distance(self.players[j].state.mv.pos);
+                    self.kill(k, j, weapon, false, false, dist, tricks::SENT_FLYING);
+                    return;
+                }
+            }
+        }
         let rounds = self.cfg.mode == GameMode::Rounds && self.round.phase != RoundPhase::Warmup;
         let p = &mut self.players[j];
         p.state.alive = false;
@@ -629,6 +643,7 @@ impl Server {
             multi: 0,
             last_kill: 0,
             spree: 0,
+            last_hit: None,
             download_budget: 0,
             cmd_credit: anticheat::MAX_CREDIT,
             aim: anticheat::AimStats::default(),
@@ -701,6 +716,7 @@ impl Server {
         p.state = PlayerState { mv: MoveState { pos: spawn.pos, ..Default::default() }, weapon, yaw: spawn.yaw, pitch: 0.0, health: 100, armor: 0, alive: true, disc: None };
         p.last_yaw = spawn.yaw;
         p.yaw_history.clear();
+        p.last_hit = None;
         p.respawn = 0.0;
         p.protected = if rounds { 0.0 } else { SPAWN_PROTECTION };
         self.hook_player("spawn", i);
@@ -840,6 +856,11 @@ impl Server {
     fn apply_lava(&mut self) {
         const LAVA_DPS: f32 = 40.0;
         for i in 0..self.players.len() {
+            let p = &mut self.players[i];
+            if p.state.alive && self.map.in_void(p.state.mv.pos) {
+                self.world_death(i, "void");
+                continue;
+            }
             let p = &mut self.players[i];
             if !p.state.alive || !self.map.in_lava(p.state.mv.pos) {
                 p.burn = 0.0;
@@ -1548,6 +1569,7 @@ impl Server {
             return false;
         }
         let damage = self.players[v].state.take_damage(damage);
+        self.players[v].last_hit = Some((shooter_id, weapon, self.tick));
         let from = self.players[shooter].state.mv.pos;
         if let Some(bot) = &mut self.players[v].bot {
             bot.on_hurt(shooter_id, from);
@@ -1862,6 +1884,7 @@ impl Server {
             }
             let damage = self.players[j].state.take_damage(damage);
             if !is_owner {
+                self.players[j].last_hit = Some((owner, weapon, self.tick));
                 if let Some(bot) = &mut self.players[j].bot {
                     bot.on_hurt(owner, pos);
                 }

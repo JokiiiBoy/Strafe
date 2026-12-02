@@ -20,6 +20,7 @@
 //! sky texture_name                    # scrolling cloud sky
 //! fog r g b density
 //! jumppad x0 y0 z0  x1 y1 z1  vx vy vz   # launch players touching the box with this velocity
+//! killz y                             # falling below this height kills (default: 25 m under the map)
 //! teleport x0 y0 z0  x1 y1 z1  x y z yaw   # touching the box sends you to x y z facing yaw
 //! item  kind x y z                    # pickup: shotgun flak rocket grenade shock lightning rail mg health mega armor heavyarmor
 //! ```
@@ -135,6 +136,9 @@ pub struct Map {
     /// Lava volumes (min, max): drawn glowing, hurt players inside.
     pub lava: Vec<(Vec3, Vec3)>,
     pub pads: Vec<JumpPad>,
+    /// Falling below this kills you (the void).
+    pub kill_y: f32,
+    kill_y_set: bool,
     pub teleports: Vec<Teleporter>,
     pub env: MapEnv,
     pub sun: Vec3,
@@ -161,7 +165,12 @@ pub struct Teleporter {
 pub const DEFAULT_MAP: &str = include_str!("../../maps/arena.map");
 
 /// Maps built into the game, by name.
-pub const BUILTIN_MAPS: &[(&str, &str)] = &[("arena", DEFAULT_MAP), ("foundry", include_str!("../../maps/foundry.map"))];
+pub const BUILTIN_MAPS: &[(&str, &str)] = &[
+    ("arena", DEFAULT_MAP),
+    ("foundry", include_str!("../../maps/foundry.map")),
+    ("skyway", include_str!("../../maps/skyway.map")),
+    ("rampage", include_str!("../../maps/rampage.map")),
+];
 
 /// Map source for a built-in map name (`arena`, `foundry`, `default`) or a file path.
 pub fn map_source(name_or_path: &str) -> anyhow::Result<String> {
@@ -193,6 +202,11 @@ impl Map {
     }
 
     /// Is a player standing (feet at `pos`) in lava?
+    /// Below the death plane (fell into the void).
+    pub fn in_void(&self, pos: Vec3) -> bool {
+        pos.y < self.kill_y
+    }
+
     pub fn in_lava(&self, pos: Vec3) -> bool {
         self.lava.iter().any(|(lo, hi)| pos.x > lo.x && pos.x < hi.x && pos.z > lo.z && pos.z < hi.z && pos.y < hi.y + 0.05 && pos.y > lo.y - 0.5)
     }
@@ -208,6 +222,8 @@ impl Map {
             items: Vec::new(),
             lava: Vec::new(),
             pads: Vec::new(),
+            kill_y: -25.0,
+            kill_y_set: false,
             teleports: Vec::new(),
             env: MapEnv::default(),
             sun: Vec3::new(-0.4, -1.0, -0.3).normalize(),
@@ -303,6 +319,10 @@ impl Map {
                     let style = rest.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
                     map.torches.push((Vec3::new(v[0], v[1], v[2]), style));
                 }
+                "killz" => {
+                    map.kill_y = nums(1)?[0];
+                    map.kill_y_set = true;
+                }
                 "jumppad" => {
                     let v = nums(9)?;
                     let (a, b) = corners(&v[..6]);
@@ -343,6 +363,10 @@ impl Map {
             map.spawns.push(Spawn { pos: Vec3::new(0.0, 1.0, 0.0), yaw: 0.0, team: Team::None });
         }
         map.world = CollisionWorld::new(map.brushes.iter().map(|b| b.brush.clone()).collect());
+        if !map.kill_y_set {
+            let lowest = map.brushes.iter().map(|b| b.brush.mesh().bounds().0.y).fold(0.0f32, f32::min);
+            map.kill_y = lowest - 25.0;
+        }
         Ok(map)
     }
 }
