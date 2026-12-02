@@ -4,3 +4,4 @@ demos/
 bans.txt
 anticheat.log
 *.key
+*.cert

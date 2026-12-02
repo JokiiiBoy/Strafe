@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Public master keys (hex) trusted by this build. Put yours here, or build
 /// with `STRAFE_OFFICIAL_KEYS=<hex>[,<hex>...] cargo build --release`.
-pub const OFFICIAL_KEYS: &[&str] = &[];
+pub const OFFICIAL_KEYS: &[&str] = &["c0c3ba6cf51b89f72e7089e747bde9a57370b2238d44b0ff543c4e41b2496605"];
 
 /// Every trusted master public key.
 pub fn trusted_keys() -> Vec<[u8; 32]> {
