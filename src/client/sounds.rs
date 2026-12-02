@@ -238,6 +238,87 @@ fn click_at(t: f32, t0: f32, n: f32, base: f32) -> f32 {
     n * decay(u, 300.0) * 0.6 + clank(u, base, 60.0) * 0.5
 }
 
+/// Crossfade the last `fade` seconds into the start so the sound loops
+/// without a click.
+fn make_loop(mut v: Vec<f32>, fade: f32) -> Sound {
+    let f = ((fade * RATE) as usize).min(v.len() / 2);
+    let len = v.len() - f;
+    for i in 0..f {
+        let a = i as f32 / f as f32;
+        v[i] = v[i] * a + v[len + i] * (1.0 - a);
+    }
+    v.truncate(len);
+    let peak = v.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
+    for s in &mut v {
+        *s *= 0.9 / peak;
+    }
+    Sound::from_samples(RATE as u32, v)
+}
+
+/// Brassy FM chord stab for a multi-kill; more kills, more notes, higher.
+fn stinger(kills: u32) -> Sound {
+    let root = 196.0 * 2f32.powf((kills as f32 - 2.0) * 2.0 / 12.0);
+    let notes: Vec<f32> = [1.0, 1.26, 1.5, 2.0, 2.52].iter().take(kills as usize + 1).map(|r| root * r).collect();
+    let mut voices: Vec<Fm> = notes.iter().map(|_| Fm::default()).collect();
+    synth_room(1.1, 300 + kills, 1.2, 0.4, move |t, _| {
+        let mut x = 0.0;
+        for (k, (hz, v)) in notes.iter().zip(voices.iter_mut()).enumerate() {
+            let t0 = k as f32 * 0.06;
+            if t >= t0 {
+                let u = t - t0;
+                x += v.run(*hz, 1.0, 2.5 * decay(u, 4.0) + 0.6) * ad(u, 0.01, 3.2);
+            }
+        }
+        drive(x * 0.6, 1.3)
+    })
+}
+
+/// A dark, moody loop in D minor (~29 s): drone, pulsing bass, a plucked
+/// arpeggio with echo, and soft industrial percussion. The reverb tail is
+/// wrapped around so it loops seamlessly.
+fn music() -> Sound {
+    const BEAT: f32 = 0.6; // 100 bpm
+    const BEATS: usize = 48;
+    let len = BEAT * BEATS as f32;
+    // Chord per 12 beats: Dm, Bb, C, Am (root, third, fifth in Hz).
+    let chords: [[f32; 3]; 4] = [[146.8, 174.6, 220.0], [116.5, 146.8, 174.6], [130.8, 164.8, 196.0], [110.0, 130.8, 164.8]];
+    let mut drone = (Osc::default(), Osc::default(), Svf::default());
+    let mut bass = Osc::default();
+    let mut pluck = Fm::default();
+    let mut pluck_f = Svf::default();
+    let mut perc = Svf::default();
+    let mut hat_f = Svf::default();
+    let dry = render(len, 401, move |t, n| {
+        let beat = t / BEAT;
+        let chord = chords[(beat as usize / 12) % 4];
+        let in_beat = beat.fract() * BEAT;
+        // Drone: two detuned saws through a slowly opening filter.
+        let cutoff = 300.0 + 200.0 * (t * TAU / len * 2.0).sin().abs();
+        let saw = drone.0.saw(chord[0] * 0.5) + drone.1.saw(chord[0] * 0.5 * 1.004);
+        let pad = drone.2.run(saw, cutoff, 1.2).low * 0.35;
+        // Bass pulse on every beat.
+        let b = bass.sine(chord[0] * 0.25 * (1.0 + 0.5 * decay(in_beat, 30.0))) * decay(in_beat, 6.0) * 0.55;
+        // Arpeggio: eighth notes walking the chord.
+        let eighth = (beat * 2.0) as usize;
+        let note = chord[[0, 1, 2, 1][eighth % 4]] * if eighth % 8 >= 4 { 2.0 } else { 1.0 };
+        let in_eighth = (beat * 2.0).fract() * BEAT * 0.5;
+        let arp = pluck_f.run(pluck.run(note * 2.0, 2.0, 1.5 * decay(in_eighth, 12.0)), 2400.0, 0.9).low * decay(in_eighth, 7.0) * 0.22;
+        // Percussion: heavy hit on beats 1 and 3, a tick on the off-beats.
+        let bar_beat = beat as usize % 4;
+        let hit = if bar_beat.is_multiple_of(2) { perc.run(n, 900.0, 0.8).low * decay(in_beat, 14.0) * 0.6 } else { 0.0 };
+        let hat = hat_f.run(n, 6500.0, 1.5).band;
+        let tick = if in_beat > BEAT * 0.5 { hat * decay(in_beat - BEAT * 0.5, 60.0) * 0.05 } else { 0.0 };
+        drive(pad + b + arp + hit + tick, 1.2)
+    });
+    let wet = reverb(&dry, 1.4, 0.45, 2.0);
+    let n = dry.len();
+    let mut out = wet[..n].to_vec();
+    for (i, s) in wet[n..].iter().enumerate() {
+        out[i % n] += s;
+    }
+    finish(out, 0.8)
+}
+
 pub struct Sounds {
     pub hammer_charge: Sound,
     pub hammer: Bank,
@@ -269,6 +350,20 @@ pub struct Sounds {
     pub pickup_weapon: Sound,
     pub pickup_health: Sound,
     pub pickup_mega: Sound,
+    pub pickup_armor: Sound,
+    pub jumppad: Sound,
+    /// Looping background track.
+    pub music: Sound,
+    /// Seamless ambience loops.
+    pub wind: Sound,
+    pub lava: Sound,
+    pub torch: Sound,
+    pub heartbeat: Sound,
+    /// Multi-kill stingers: double, multi, mega, monster (index = kills - 2).
+    pub multi: [Sound; 4],
+    /// Killing spree stinger.
+    pub spree: Sound,
+    pub first_blood: Sound,
 }
 
 impl Sounds {
@@ -521,6 +616,90 @@ impl Sounds {
                     fm.run(hz, 2.0, 1.5) * ad(t, 0.02, 3.5)
                 })
             },
+            pickup_armor: synth_room(0.6, 113, 0.9, 0.3, |t, n| {
+                // Heavy plate clank plus a bright rising two-note chime.
+                let s = |hz: f32| (t * hz * TAU).sin();
+                let chime = s(587.0) * ad(t, 0.005, 9.0) + if t > 0.08 { s(880.0) * decay(t - 0.08, 8.0) } else { 0.0 };
+                clank(t, 420.0, 14.0) * 0.8 + n * decay(t, 90.0) * 0.4 + chime * 0.5
+            }),
+            jumppad: synth_room(0.6, 117, 0.9, 0.3, {
+                let mut osc = Osc::default();
+                let mut f = Svf::default();
+                move |t, n| {
+                    // Springy "thoom": a bass note bending up plus a rush of air.
+                    let boing = osc.sine(70.0 + 260.0 * (1.0 - decay(t, 9.0))) * ad(t, 0.003, 7.0);
+                    let air = f.run(n, 600.0 + 3000.0 * t, 1.5).band * ad(t, 0.02, 6.0) * 0.6;
+                    drive(boing + air, 1.4)
+                }
+            }),
+            music: music(),
+            wind: make_loop(render(12.0, 201, {
+                let mut f = Svf::default();
+                let mut g = Svf::default();
+                move |t, n| {
+                    // Two bands of noise with slow gusts (whole cycles over the loop).
+                    let gust = 0.55 + 0.45 * (t * TAU / 6.0).sin() * (t * TAU / 4.0).cos();
+                    let low = f.run(n, 260.0 + 140.0 * gust, 1.2).band;
+                    let whistle = g.run(n, 900.0 + 400.0 * (t * TAU / 3.0).sin(), 6.0).band * 0.25;
+                    (low + whistle) * gust
+                }
+            }), 0.5),
+            lava: make_loop(render(8.0, 203, {
+                let mut f = Svf::default();
+                let mut brown = Brown(0.0);
+                let mut sub = Osc::default();
+                let mut nz = Noise(77);
+                let mut next = 0.0f32;
+                let mut bubble_t = -1.0f32;
+                let mut bubble_hz = 200.0f32;
+                move |t, n| {
+                    // Deep rumble plus random bubbles popping.
+                    let rumble = f.run(brown.run(n), 140.0, 0.8).low * 1.5 + sub.sine(41.0) * 0.25;
+                    if t >= next {
+                        bubble_t = t;
+                        bubble_hz = 140.0 + (nz.white() + 1.0) * 160.0;
+                        next = t + 0.08 + (nz.white() + 1.0) * 0.25;
+                    }
+                    let u = t - bubble_t;
+                    let bubble = if u >= 0.0 { (u * bubble_hz * (1.0 + u * 8.0) * TAU).sin() * decay(u, 30.0) * 0.5 } else { 0.0 };
+                    rumble + bubble
+                }
+            }), 0.4),
+            torch: make_loop(render(6.0, 207, {
+                let mut f = Svf::default();
+                let mut g = Svf::default();
+                let mut nz = Noise(91);
+                move |_t, n| {
+                    // Soft roar of the flame and sharp crackles.
+                    let roar = f.run(n, 500.0, 0.7).low * 0.6;
+                    let pop = if nz.white() > 0.9993 { 1.0 } else { 0.0 };
+                    let crackle = g.run(pop * 6.0 + n * 0.02, 3000.0, 3.0).band;
+                    roar + crackle
+                }
+            }), 0.3),
+            heartbeat: make_loop(render(0.9, 211, {
+                let mut a = Osc::default();
+                move |t, _| {
+                    let beat = |t0: f32| if t >= t0 { decay(t - t0, 28.0) } else { 0.0 };
+                    a.sine(48.0) * (beat(0.0) + beat(0.22) * 0.7)
+                }
+            }), 0.02),
+            multi: [0, 1, 2, 3].map(|k| stinger(k + 2)),
+            spree: synth_room(1.6, 223, 1.4, 0.45, {
+                let mut fm = Fm::default();
+                let mut fm2 = Fm::default();
+                move |t, _| {
+                    // Two heavy low hits, then a rising swell.
+                    let hit = |t0: f32| if t >= t0 { decay(t - t0, 5.0) } else { 0.0 };
+                    let low = fm.run(73.4, 1.0, 3.0 * hit(0.0).max(hit(0.32))) * (hit(0.0) + hit(0.32));
+                    let swell = fm2.run(146.8 * (1.0 + (t - 0.6).max(0.0) * 0.5), 2.0, 1.8) * ad((t - 0.6).max(0.0), 0.5, 2.5) * (t > 0.6) as u8 as f32;
+                    drive(low + swell * 0.7, 1.6)
+                }
+            }),
+            first_blood: synth_room(1.2, 227, 1.2, 0.4, {
+                let mut fm = Fm::default();
+                move |t, _| fm.run(110.0 * (1.0 - t * 0.2), 3.5, 4.0 * decay(t, 3.0)) * ad(t, 0.005, 3.0)
+            }),
         }
     }
 
@@ -567,5 +746,57 @@ mod tests {
         let a = s.machinegun.get().samples().as_ptr();
         let b = s.machinegun.get().samples().as_ptr();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn loops_are_seamless_lengths() {
+        let s = Sounds::new();
+        assert!((s.music.duration() - 28.8).abs() < 0.05, "{}", s.music.duration());
+        for l in [&s.music, &s.wind, &s.lava, &s.torch, &s.heartbeat] {
+            let v = l.samples();
+            assert!(v.iter().all(|x| x.is_finite()));
+            // The loop point doesn't jump.
+            assert!((v[0] - v[v.len() - 1]).abs() < 0.25, "{} vs {}", v[0], v[v.len() - 1]);
+        }
+    }
+
+    /// `STRAFE_DUMP_SOUNDS=dir cargo test dump_sounds` writes every sound as a WAV file.
+    #[test]
+    fn dump_sounds() {
+        let Ok(dir) = std::env::var("STRAFE_DUMP_SOUNDS") else { return };
+        let s = Sounds::new();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut all: Vec<(String, &Sound)> = Vec::new();
+        for w in WeaponKind::ALL {
+            all.push((format!("{w:?}"), s.fire(w, false)));
+            all.push((format!("{w:?}_alt"), s.fire(w, true)));
+        }
+        for (name, snd) in [("music", &s.music), ("wind", &s.wind), ("lava", &s.lava), ("torch", &s.torch), ("heartbeat", &s.heartbeat), ("spree", &s.spree), ("first_blood", &s.first_blood), ("hammer_charge", &s.hammer_charge), ("explosion", s.explosion.get()), ("combo", &s.combo)] {
+            all.push((name.to_string(), snd));
+        }
+        for (k, m) in s.multi.iter().enumerate() {
+            all.push((format!("multi{}", k + 2), m));
+        }
+        for (name, snd) in all {
+            let v = snd.samples();
+            let mut bytes = Vec::with_capacity(44 + v.len() * 2);
+            let data_len = (v.len() * 2) as u32;
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt ");
+            bytes.extend_from_slice(&16u32.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&(RATE as u32).to_le_bytes());
+            bytes.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&data_len.to_le_bytes());
+            for x in v {
+                bytes.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+            }
+            std::fs::write(format!("{dir}/{name}.wav"), bytes).unwrap();
+        }
     }
 }

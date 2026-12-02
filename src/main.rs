@@ -32,7 +32,8 @@ SERVER OPTIONS (--host / --server):
     --mode MODE         ffa | tdm | rounds (default ffa)
     --bots N            number of bots (default 5 when hosting, 0 dedicated)
     --bot-skill F       0.0 - 1.0 (default 0.4)
-    --map FILE          custom map file
+    --map NAME|FILE     built-in map (arena, foundry) or a .map file
+    --maps LIST         map rotation, e.g. arena,foundry
     --airaccel F        air acceleration (default 100; CS:GO is 12)
     --no-autobhop       require timing jumps instead of holding space
     --time SECONDS      match length for ffa/tdm (default 600)
@@ -96,6 +97,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--bots" => a.bots = Some(val()?.parse()?),
             "--bot-skill" => a.server_settings.push(("bot_skill".into(), val()?)),
             "--map" => a.server_settings.push(("map".into(), val()?)),
+            "--maps" => a.server_settings.push(("maps".into(), val()?)),
             "--airaccel" => a.server_settings.push(("airaccel".into(), val()?)),
             "--no-autobhop" => a.server_settings.push(("autobhop".into(), "0".into())),
             "--time" => a.server_settings.push(("timelimit".into(), val()?)),

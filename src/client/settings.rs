@@ -9,6 +9,10 @@ pub struct Settings {
     pub sensitivity: f32,
     pub fov: f32,
     pub volume: f32,
+    /// Background music volume (0 = off).
+    pub music: f32,
+    /// Screen shake strength (0 = off, 1 = full).
+    pub shake: f32,
     /// Recently joined servers (host:port), newest first.
     pub recent: Vec<String>,
     pub host_name: String,
@@ -16,6 +20,8 @@ pub struct Settings {
     pub host_bots: usize,
     pub host_skill: f32,
     pub host_password: String,
+    /// Built-in map name, or "rotation" for all of them in turn.
+    pub host_map: String,
     /// Old-school filter: low resolution, limited palette, dithering.
     pub retro: bool,
     /// Size of one "pixel" in screen pixels when the filter is on.
@@ -29,12 +35,15 @@ impl Default for Settings {
             sensitivity: 2.0,
             fov: 74.0,
             volume: 0.7,
+            music: 0.35,
+            shake: 1.0,
             recent: Vec::new(),
             host_name: "My STRAFE server".into(),
             host_mode: GameMode::Deathmatch,
             host_bots: 5,
             host_skill: 0.4,
             host_password: String::new(),
+            host_map: "arena".into(),
             retro: true,
             pixel_size: 3,
         }
@@ -70,12 +79,15 @@ impl Settings {
                 "sensitivity" => s.sensitivity = v.parse().unwrap_or(s.sensitivity),
                 "fov" => s.fov = v.parse().unwrap_or(s.fov),
                 "volume" => s.volume = v.parse().unwrap_or(s.volume),
+                "music" => s.music = v.parse::<f32>().unwrap_or(s.music).clamp(0.0, 1.0),
+                "shake" => s.shake = v.parse::<f32>().unwrap_or(s.shake).clamp(0.0, 1.0),
                 "recent" => s.recent = v.split(',').filter(|a| !a.is_empty()).map(String::from).take(8).collect(),
                 "host_name" => s.host_name = v.to_string(),
                 "host_mode" => s.host_mode = GameMode::parse(v).unwrap_or_default(),
                 "host_bots" => s.host_bots = v.parse().unwrap_or(s.host_bots),
                 "host_skill" => s.host_skill = v.parse().unwrap_or(s.host_skill),
                 "host_password" => s.host_password = v.to_string(),
+                "host_map" => s.host_map = v.to_string(),
                 "retro" => s.retro = v != "0" && v != "false",
                 "pixel_size" => s.pixel_size = v.parse::<u32>().unwrap_or(s.pixel_size).clamp(1, 6),
                 _ => {}
@@ -90,17 +102,20 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "name={}\nsensitivity={}\nfov={}\nvolume={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nretro={}\npixel_size={}\n",
+            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nretro={}\npixel_size={}\n",
             self.name,
             self.sensitivity,
             self.fov,
             self.volume,
+            self.music,
+            self.shake,
             self.recent.join(","),
             self.host_name,
             self.host_mode.short(),
             self.host_bots,
             self.host_skill,
             self.host_password,
+            self.host_map,
             self.retro as u8,
             self.pixel_size
         );

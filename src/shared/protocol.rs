@@ -154,6 +154,34 @@ pub mod tricks {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Announcement {
+    FirstBlood,
+    /// Kills in quick succession (2 = double kill...).
+    Multi(u8),
+    /// Kills without dying (every 5).
+    Spree(u16),
+}
+
+impl Announcement {
+    pub fn title(self) -> String {
+        match self {
+            Announcement::FirstBlood => "FIRST BLOOD".into(),
+            Announcement::Multi(2) => "DOUBLE KILL".into(),
+            Announcement::Multi(3) => "MULTI KILL".into(),
+            Announcement::Multi(4) => "MEGA KILL".into(),
+            Announcement::Multi(_) => "MONSTER KILL".into(),
+            Announcement::Spree(n) => match n {
+                5 => "KILLING SPREE".into(),
+                10 => "RAMPAGE".into(),
+                15 => "DOMINATING".into(),
+                20 => "UNSTOPPABLE".into(),
+                _ => "GODLIKE".into(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GameEvent {
     Kill { killer: u8, victim: u8, weapon: WeaponKind, tricks: u16, score: i32 },
@@ -166,6 +194,8 @@ pub enum GameEvent {
     Explosion { pos: Vec3, radius: f32, combo: bool },
     /// A player translocated.
     Teleport { player: u8, from: Vec3, to: Vec3 },
+    /// A player hit a jump pad.
+    Pad { player: u8, pos: Vec3 },
     /// A projectile weapon fired (for sounds and muzzle flashes).
     Launch { shooter: u8, weapon: WeaponKind, alt: bool },
     /// Someone picked up a map item.
@@ -178,6 +208,8 @@ pub enum GameEvent {
     Banner { text: String },
     /// Killed by the world (lava, falling...).
     Died { victim: u8, cause: String },
+    /// First blood, multi-kill or killing spree.
+    Announce { player: u8, what: Announcement },
     RoundStart { round: u16 },
     RoundEnd { winner: Team },
     MatchOver { winner: u8, team: Team },

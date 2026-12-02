@@ -44,6 +44,8 @@ pub struct ServerConfig {
     pub bot_skill: f32,
     pub move_cfg: MoveConfig,
     pub map_source: String,
+    /// Map rotation: after each match the next map in this list loads (names or files).
+    pub rotation: Vec<String>,
     /// Match length in seconds (deathmatch modes).
     pub match_time: f32,
     pub frag_limit: u16,
@@ -67,6 +69,7 @@ impl Default for ServerConfig {
             bot_skill: 0.4,
             move_cfg: MoveConfig::default(),
             map_source: crate::shared::map::DEFAULT_MAP.to_string(),
+            rotation: Vec::new(),
             match_time: 600.0,
             frag_limit: 50,
             rounds_to_win: 8,
@@ -89,11 +92,7 @@ impl ServerConfig {
             "password" => self.password = value.to_string(),
             "mode" => self.mode = GameMode::parse(value).ok_or(format!("unknown mode `{value}` (ffa, tdm, rounds)"))?,
             "map" => {
-                self.map_source = if value.is_empty() || value == "default" {
-                    crate::shared::map::DEFAULT_MAP.to_string()
-                } else {
-                    std::fs::read_to_string(value).map_err(|e| format!("can't read map {value}: {e}"))?
-                }
+                self.map_source = crate::shared::map::map_source(value).map_err(|e| e.to_string())?;
             }
             "bots" => self.bots = num(value)? as usize,
             "bot_skill" | "botskill" => self.bot_skill = num(value)?.clamp(0.0, 1.0),
@@ -107,6 +106,12 @@ impl ServerConfig {
             "gravity" => self.move_cfg.gravity = num(value)?.max(0.0),
             "maxspeed" => self.move_cfg.max_speed = num(value)?.max(0.5),
             "jumpspeed" => self.move_cfg.jump_speed = num(value)?.max(0.0),
+            "maps" | "rotation" => {
+                self.rotation = value.split([',', ' ']).filter(|m| !m.is_empty()).map(String::from).collect();
+                for m in &self.rotation {
+                    crate::shared::map::map_source(m).map_err(|e| e.to_string())?;
+                }
+            }
             "loadout" => {
                 self.loadout = match value {
                     "arena" | "pickups" => Loadout::Arena,

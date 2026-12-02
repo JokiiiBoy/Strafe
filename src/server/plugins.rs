@@ -27,6 +27,7 @@ pub enum Action {
     Tell(u8, String),
     Banner(String),
     SetHealth(u8, i32),
+    SetArmor(u8, i32),
     AddScore(u8, i32),
     Kill(u8),
     Teleport(u8, Vec3),
@@ -56,6 +57,7 @@ pub struct PlayerView {
     pub kills: u16,
     pub deaths: u16,
     pub health: i32,
+    pub armor: i32,
     pub alive: bool,
     pub bot: bool,
     pub pos: Vec3,
@@ -107,6 +109,7 @@ pub fn player_table<'lua>(lua: &'lua Lua, p: &PlayerView) -> mlua::Result<Table<
     t.set("kills", p.kills)?;
     t.set("deaths", p.deaths)?;
     t.set("health", p.health)?;
+    t.set("armor", p.armor)?;
     t.set("alive", p.alive)?;
     t.set("bot", p.bot)?;
     t.set("pos", vec_table(lua, p.pos)?)?;
@@ -149,6 +152,7 @@ impl Plugins {
             action!("tell", (u8, String), |(id, t)| Action::Tell(id, t));
             action!("banner", String, Action::Banner);
             action!("set_health", (u8, i32), |(id, h)| Action::SetHealth(id, h));
+            action!("set_armor", (u8, i32), |(id, a)| Action::SetArmor(id, a));
             action!("add_score", (u8, i32), |(id, n)| Action::AddScore(id, n));
             action!("kill", u8, Action::Kill);
             action!("teleport", (u8, f32, f32, f32), |(id, x, y, z)| Action::Teleport(id, Vec3::new(x, y, z)));
@@ -318,6 +322,7 @@ mod tests {
             kills: 0,
             deaths: 0,
             health: 40,
+            armor: 0,
             alive: true,
             bot: false,
             pos: Vec3::ZERO,

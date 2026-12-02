@@ -19,7 +19,9 @@
 //! sunlight intensity                  # sun strength (0 = none)
 //! sky texture_name                    # scrolling cloud sky
 //! fog r g b density
-//! item  kind x y z                    # pickup: shotgun flak rocket grenade shock lightning rail mg health mega
+//! jumppad x0 y0 z0  x1 y1 z1  vx vy vz   # launch players touching the box with this velocity
+//! teleport x0 y0 z0  x1 y1 z1  x y z yaw   # touching the box sends you to x y z facing yaw
+//! item  kind x y z                    # pickup: shotgun flak rocket grenade shock lightning rail mg health mega armor heavyarmor
 //! ```
 
 use rust_engine::collision::{Axis, Brush, CollisionWorld};
@@ -54,6 +56,10 @@ pub enum ItemKind {
     Health,
     /// +100 health (up to 200, slowly wears off).
     Mega,
+    /// Armor shard: +50 armor (up to 150).
+    Armor,
+    /// Heavy armor: +100 armor (up to 200).
+    HeavyArmor,
 }
 
 impl ItemKind {
@@ -69,6 +75,8 @@ impl ItemKind {
             "mg" | "machinegun" | "ak" | "rifle" | "deagle" | "pistol" => ItemKind::Weapon(WeaponKind::Machinegun),
             "health" => ItemKind::Health,
             "mega" => ItemKind::Mega,
+            "armor" => ItemKind::Armor,
+            "heavyarmor" | "heavy_armor" => ItemKind::HeavyArmor,
             _ => return None,
         })
     }
@@ -78,6 +86,8 @@ impl ItemKind {
             ItemKind::Weapon(_) => 15.0,
             ItemKind::Health => 20.0,
             ItemKind::Mega => 45.0,
+            ItemKind::Armor => 25.0,
+            ItemKind::HeavyArmor => 40.0,
         }
     }
     pub fn name(self) -> &'static str {
@@ -85,6 +95,8 @@ impl ItemKind {
             ItemKind::Weapon(w) => w.def().name,
             ItemKind::Health => "Health",
             ItemKind::Mega => "Mega Health",
+            ItemKind::Armor => "Armor",
+            ItemKind::HeavyArmor => "Heavy Armor",
         }
     }
 }
@@ -122,12 +134,46 @@ pub struct Map {
     pub items: Vec<MapItem>,
     /// Lava volumes (min, max): drawn glowing, hurt players inside.
     pub lava: Vec<(Vec3, Vec3)>,
+    pub pads: Vec<JumpPad>,
+    pub teleports: Vec<Teleporter>,
     pub env: MapEnv,
     pub sun: Vec3,
     pub source: String,
 }
 
+/// Touch it and you fly: sets your velocity (Quake-style jump pad).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JumpPad {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub vel: Vec3,
+}
+
+/// Touch it and you appear at `dest` facing `yaw`, keeping your speed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Teleporter {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub dest: Vec3,
+    pub yaw: f32,
+}
+
 pub const DEFAULT_MAP: &str = include_str!("../../maps/arena.map");
+
+/// Maps built into the game, by name.
+pub const BUILTIN_MAPS: &[(&str, &str)] = &[("arena", DEFAULT_MAP), ("foundry", include_str!("../../maps/foundry.map"))];
+
+/// Map source for a built-in map name (`arena`, `foundry`, `default`) or a file path.
+pub fn map_source(name_or_path: &str) -> anyhow::Result<String> {
+    let key = name_or_path.trim().to_ascii_lowercase();
+    if key.is_empty() || key == "default" {
+        return Ok(DEFAULT_MAP.to_string());
+    }
+    if let Some((_, src)) = BUILTIN_MAPS.iter().find(|(n, _)| *n == key) {
+        return Ok(src.to_string());
+    }
+    std::fs::read_to_string(name_or_path).map_err(|e| anyhow::anyhow!("can't read map {name_or_path}: {e}"))
+}
 
 impl Map {
     /// Spawns usable by `team`. Team modes prefer team spawns; maps without
@@ -161,6 +207,8 @@ impl Map {
             torches: Vec::new(),
             items: Vec::new(),
             lava: Vec::new(),
+            pads: Vec::new(),
+            teleports: Vec::new(),
             env: MapEnv::default(),
             sun: Vec3::new(-0.4, -1.0, -0.3).normalize(),
             source: source.to_string(),
@@ -255,6 +303,16 @@ impl Map {
                     let style = rest.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
                     map.torches.push((Vec3::new(v[0], v[1], v[2]), style));
                 }
+                "jumppad" => {
+                    let v = nums(9)?;
+                    let (a, b) = corners(&v[..6]);
+                    map.pads.push(JumpPad { min: a.min(b), max: a.max(b), vel: Vec3::new(v[6], v[7], v[8]) });
+                }
+                "teleport" => {
+                    let v = nums(10)?;
+                    let (a, b) = corners(&v[..6]);
+                    map.teleports.push(Teleporter { min: a.min(b), max: a.max(b), dest: Vec3::new(v[6], v[7], v[8]), yaw: v[9].to_radians() });
+                }
                 "lava" => {
                     let (a, b) = corners(&nums(6)?);
                     map.lava.push((a.min(b), a.max(b)));
@@ -295,7 +353,8 @@ mod tests {
 
     #[test]
     fn default_map_parses_and_spawns_are_free() {
-        let map = Map::parse(DEFAULT_MAP).unwrap();
+        for (name, src) in BUILTIN_MAPS {
+        let map = Map::parse(src).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(map.brushes.len() > 20);
         assert!(map.spawns.len() >= 8);
         assert!(!map.spawns_for(Team::Red).is_empty() && !map.spawns_for(Team::Blue).is_empty());
@@ -305,22 +364,31 @@ mod tests {
             let center = *pos + Vec3::Y * (half.y + 0.05);
             assert!(!map.world.box_overlaps(center, half), "spawn {pos} is inside geometry");
             // There's floor below each spawn.
-            assert!(map.world.trace_ray(*pos + Vec3::Y * 0.1, *pos - Vec3::Y * 3.0).hit(), "spawn {pos} has no floor");
+            assert!(map.world.trace_ray(*pos + Vec3::Y * 0.1, *pos - Vec3::Y * 3.0).hit(), "{name}: spawn {pos} has no floor");
+        }
+        // Teleporters arrive somewhere free, on a floor.
+        for t in &map.teleports {
+            let half = super::super::movement::half_extents(false);
+            assert!(!map.world.box_overlaps(t.dest + Vec3::Y * (half.y + 0.05), half), "{name}: teleport dest {} blocked", t.dest);
+            assert!(map.world.trace_ray(t.dest + Vec3::Y * 0.1, t.dest - Vec3::Y * 3.0).hit(), "{name}: teleport dest floats");
+        }
         }
     }
 
     #[test]
     fn every_weapon_pickup_is_reachable() {
-        let map = Map::parse(DEFAULT_MAP).unwrap();
+        for (name, src) in BUILTIN_MAPS {
+        let map = Map::parse(src).unwrap();
         for it in &map.items {
             let center = it.pos + Vec3::Y * 0.6;
-            assert!(!map.world.box_overlaps(center, Vec3::splat(0.4)), "{:?} at {} is inside geometry", it.kind, it.pos);
+            assert!(!map.world.box_overlaps(center, Vec3::splat(0.4)), "{name}: {:?} at {} is inside geometry", it.kind, it.pos);
             assert!(map.world.trace_ray(it.pos + Vec3::Y * 0.1, it.pos - Vec3::Y * 3.0).hit(), "{:?} at {} floats", it.kind, it.pos);
         }
         // Every weapon except the spawn loadout can be found on the map.
         let spawn = crate::shared::weapons::WeaponState::arena_loadout();
         for w in crate::shared::weapons::WeaponKind::ALL.into_iter().filter(|w| !spawn.owns(*w)) {
-            assert!(map.items.iter().any(|it| it.kind == ItemKind::Weapon(w)), "no {w:?} pickup");
+            assert!(map.items.iter().any(|it| it.kind == ItemKind::Weapon(w)), "{name}: no {w:?} pickup");
+        }
         }
     }
 }

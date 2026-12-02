@@ -7,7 +7,7 @@ Files in `examples/` are not loaded. Copy one up a level to turn it on:
 | File | What it does |
 |---|---|
 | `welcome.lua` | greets players, adds `!help !stats !time !top` chat commands |
-| `killstreaks.lua` | killing-spree banners and bonus points |
+| `killstreaks.lua` | bonus points for ending someone's killing spree |
 | `examples/lowgravity.lua` | low gravity, higher jumps |
 | `examples/instagib.lua` | shock rifle only, one hit kills |
 | `examples/vampire.lua` | damage you deal heals you |
@@ -36,7 +36,7 @@ strafe.on("event", function(...) ... end)
 | `second` | (none), every second | |
 | `command` | console line the server didn't recognize | a string is printed as the reply |
 
-A **player** is a table: `id, name, team ("red"/"blue"/"none"), score, kills, deaths, health, alive, bot, weapon, pos {x,y,z}, vel {x,y,z}`.
+A **player** is a table: `id, name, team ("red"/"blue"/"none"), score, kills, deaths, health, armor, alive, bot, weapon, pos {x,y,z}, vel {x,y,z}`.
 
 ## Functions
 
@@ -46,7 +46,7 @@ A **player** is a table: `id, name, team ("red"/"blue"/"none"), score, kills, de
 | `strafe.tell(id, text)` | message one player |
 | `strafe.banner(text)` | big centered message |
 | `strafe.players()` / `strafe.player(id)` | player tables (`player` returns nil if gone) |
-| `strafe.set_health(id, hp)` | |
+| `strafe.set_health(id, hp)` / `strafe.set_armor(id, armor)` | |
 | `strafe.add_score(id, points)` | |
 | `strafe.kill(id)` | |
 | `strafe.teleport(id, x, y, z)` / `strafe.set_velocity(id, x, y, z)` | |

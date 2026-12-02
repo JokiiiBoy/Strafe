@@ -15,7 +15,8 @@ use crate::shared::ballistics::trace_bullet;
 use crate::shared::map::{Map, DEFAULT_MAP};
 use crate::shared::movement::{MoveConfig, CROUCH_EYE, STAND_EYE};
 use crate::shared::player::{buttons, freeze_cmd, hitboxes, ray_player, simulate, PlayerState, SimEvents, UserCmd};
-use crate::shared::protocol::{tricks, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
+use crate::shared::protocol::{tricks, Announcement, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
+use rust_engine::audio::Loop;
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::map::ItemKind;
 use crate::shared::projectile::{advance, translocate_destination, ProjState};
@@ -103,6 +104,9 @@ pub struct ClientGame {
     server_name: String,
     visuals: Option<Visuals>,
     sounds: Sounds,
+    /// Background music and ambience loops (wind, lava, torch, heartbeat).
+    music: Option<Loop>,
+    ambience: [Option<Loop>; 4],
     hud: HudState,
 
     // input
@@ -163,6 +167,8 @@ pub struct ClientGame {
     // view effects
     anim: VmAnim,
     punch: f32,
+    /// Screen-shake "trauma", 0..1; the shake is its square, so small hits are subtle.
+    shake: f32,
     menu_orbit: f32,
     slash_t: Option<f32>,
     bolt_t: Option<f32>,
@@ -188,6 +194,8 @@ impl ClientGame {
             server_name: String::new(),
             visuals: None,
             sounds: Sounds::new(),
+            music: None,
+            ambience: [None, None, None, None],
             hud: HudState::default(),
             yaw: 0.0,
             pitch: 0.0,
@@ -235,6 +243,7 @@ impl ClientGame {
             spectate: None,
             anim: VmAnim::default(),
             punch: 0.0,
+            shake: 0.0,
             menu_orbit: 0.0,
             slash_t: None,
             bolt_t: None,
@@ -347,6 +356,13 @@ impl ClientGame {
             port: DEFAULT_PORT,
             ..Default::default()
         };
+        let mut cfg = cfg;
+        let all: Vec<String> = crate::shared::map::BUILTIN_MAPS.iter().map(|(n, _)| n.to_string()).collect();
+        if st.host_map == "rotation" {
+            cfg.rotation = all;
+        } else if let Ok(src) = crate::shared::map::map_source(&st.host_map) {
+            cfg.map_source = src;
+        }
         self.host(ctx, cfg);
     }
 
@@ -483,7 +499,7 @@ impl ClientGame {
         self.teleports.retain(|seq, _| *seq > last_cmd);
         let mut st = server_state;
         for cmd in &self.pending {
-            simulate(self.my_id, &mut st, cmd, &self.move_cfg, &map.world, TICK_DT);
+            simulate(self.my_id, &mut st, cmd, &self.move_cfg, map, TICK_DT);
             // Replay predicted translocator teleports at the same command.
             if let Some(dest) = self.teleports.get(&cmd.seq) {
                 st.mv.pos = *dest;
@@ -545,7 +561,34 @@ impl ClientGame {
                     age: 0.0,
                 });
             }
-            GameEvent::Hit { shooter, victim, headshot, .. } => {
+            GameEvent::Announce { player, what } => {
+                let name = self.name_of(player);
+                let title = what.title();
+                if player == self.my_id {
+                    let snd = match what {
+                        Announcement::Multi(n) => &self.sounds.multi[(n as usize).clamp(2, 5) - 2],
+                        Announcement::Spree(_) => &self.sounds.spree,
+                        Announcement::FirstBlood => &self.sounds.first_blood,
+                    };
+                    ctx.audio.play(snd, 0.7);
+                    self.hud.banner = Some((title, 2.5));
+                } else {
+                    // Everyone hears big moments, quieter.
+                    if !matches!(what, Announcement::Multi(_)) {
+                        let snd = if matches!(what, Announcement::FirstBlood) { &self.sounds.first_blood } else { &self.sounds.spree };
+                        ctx.audio.play(snd, 0.35);
+                    }
+                    self.push_info(format!("{name}: {title}"), [1.0, 0.6, 0.25]);
+                }
+            }
+            GameEvent::Hit { shooter, victim, headshot, damage } => {
+                if victim == self.my_id && shooter != self.my_id {
+                    // Show where it came from, and shake with the size of the hit.
+                    if let Some(r) = self.remote(shooter) {
+                        self.hud.damage_from.push((r.pos, 1.0));
+                    }
+                    self.shake = (self.shake + 0.2 + damage as f32 / 120.0).min(1.0);
+                }
                 if shooter == self.my_id {
                     self.hud.hitmarker = 0.25;
                     self.hud.hitmarker_head = headshot;
@@ -562,7 +605,7 @@ impl ClientGame {
                 if shooter == self.my_id {
                     return; // predicted locally
                 }
-                ctx.audio.play_at(self.sounds.fire(weapon, false), from, 1.0);
+                play_world(ctx, self.map.as_ref(), self.sounds.fire(weapon, false), from, 1.0);
                 let remote = self.remote(shooter);
                 if let Some(v) = self.visuals.as_mut() {
                     let muzzle = remote.map_or(from, |r| v.remote_muzzle(shooter, &r.pose(true)));
@@ -578,7 +621,7 @@ impl ClientGame {
                         }
                         _ => {
                             v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
-                            v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z));
+                            v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z), weapon);
                         }
                     }
                     if weapon != WeaponKind::Hammer {
@@ -592,7 +635,7 @@ impl ClientGame {
                 if shooter == self.my_id {
                     return; // predicted locally
                 }
-                ctx.audio.play_at(self.sounds.fire(weapon, false), from, 1.0);
+                play_world(ctx, self.map.as_ref(), self.sounds.fire(weapon, false), from, 1.0);
                 let remote = self.remote(shooter);
                 if let Some(v) = self.visuals.as_mut() {
                     let muzzle = remote.map_or(from, |r| v.remote_muzzle(shooter, &r.pose(true)));
@@ -626,8 +669,9 @@ impl ClientGame {
                     ItemKind::Weapon(_) => &self.sounds.pickup_weapon,
                     ItemKind::Health => &self.sounds.pickup_health,
                     ItemKind::Mega => &self.sounds.pickup_mega,
+                    ItemKind::Armor | ItemKind::HeavyArmor => &self.sounds.pickup_armor,
                 };
-                ctx.audio.play_at(snd, it.pos, if player == self.my_id { 0.8 } else { 0.5 });
+                play_world(ctx, self.map.as_ref(), snd, it.pos, if player == self.my_id { 0.8 } else { 0.5 });
                 if player == self.my_id {
                     self.push_info(format!("You got the {}", it.kind.name()), [1.0, 0.8, 0.3]);
                 }
@@ -680,24 +724,43 @@ impl ClientGame {
             }
             GameEvent::Explosion { pos, radius, combo } => {
                 let snd = if combo { &self.sounds.combo } else { self.sounds.explosion.get() };
-                ctx.audio.play_at(snd, pos, if combo { 1.6 } else { 1.2 });
+                play_world(ctx, self.map.as_ref(), snd, pos, if combo { 1.6 } else { 1.2 });
+                // The nearest surface within reach gets a scorch mark.
+                let ground = self.map.as_ref().and_then(|m| {
+                    [Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::Y]
+                        .iter()
+                        .map(|d| m.world.trace_ray(pos, pos + *d * 0.6))
+                        .filter(|tr| tr.hit())
+                        .min_by(|a, b| a.fraction.total_cmp(&b.fraction))
+                        .map(|tr| (tr.end, tr.normal))
+                });
                 if let Some(v) = self.visuals.as_mut() {
-                    v.explosion(ctx, pos, radius, combo);
+                    v.explosion(ctx, pos, radius, combo, ground);
                 }
-                // Screen shake for nearby blasts.
+                // Screen shake and a view kick for nearby blasts.
                 let d = pos.distance(ctx.camera.position);
-                if d < radius * 2.5 {
-                    self.punch += (1.0 - d / (radius * 2.5)) * 0.06;
+                let reach = radius * 3.5;
+                if d < reach {
+                    let k = 1.0 - d / reach;
+                    self.punch += k * 0.05;
+                    self.shake = (self.shake + k * if combo { 0.9 } else { 0.7 }).min(1.0);
+                }
+            }
+            GameEvent::Pad { player, pos } => {
+                if player != self.my_id {
+                    play_world(ctx, self.map.as_ref(), &self.sounds.jumppad, pos, 1.0);
                 }
             }
             GameEvent::Teleport { player, from, to } => {
-                ctx.audio.play_at(&self.sounds.teleport, from, 0.7);
-                ctx.audio.play_at(&self.sounds.teleport, to, 0.9);
+                if player == self.my_id {
+                    return; // predicted locally
+                }
+                play_world(ctx, self.map.as_ref(), &self.sounds.teleport, from, 0.7);
+                play_world(ctx, self.map.as_ref(), &self.sounds.teleport, to, 0.9);
                 if let Some(v) = self.visuals.as_mut() {
                     v.teleport_flash(ctx, from);
                     v.teleport_flash(ctx, to);
                 }
-                let _ = player;
             }
             GameEvent::Launch { shooter, weapon, alt } => {
                 if shooter == self.my_id {
@@ -705,12 +768,12 @@ impl ClientGame {
                 }
                 let remote = self.remote(shooter);
                 let at = remote.map_or(ctx.camera.position, |r| r.pos + Vec3::Y * 1.4);
-                ctx.audio.play_at(self.sounds.fire(weapon, alt), at, 1.0);
+                play_world(ctx, self.map.as_ref(), self.sounds.fire(weapon, alt), at, 1.0);
                 if let (Some(r), Some(v)) = (remote, self.visuals.as_mut()) {
                     let muzzle = v.remote_muzzle(shooter, &r.pose(true));
                     v.on_remote_shot(ctx, shooter, &r.pose(true));
                     if weapon != WeaponKind::Translocator {
-                        v.muzzle_flash(ctx, muzzle, crate::shared::weapons::view_dir(r.yaw, r.pitch));
+                        v.muzzle_flash(ctx, muzzle, crate::shared::weapons::view_dir(r.yaw, r.pitch), weapon);
                     }
                 }
             }
@@ -754,6 +817,43 @@ impl ClientGame {
     }
 
     // ---------------------------------------------------------------- input
+
+    /// Music and level ambience: loops whose volume follows where you are.
+    fn update_audio(&mut self, ctx: &mut Context) {
+        if !ctx.audio.is_enabled() {
+            return;
+        }
+        let master = self.settings.volume;
+        let playing = matches!(self.phase, Phase::Playing) && !self.paused;
+        if self.music.is_none() {
+            self.music = ctx.audio.play_loop(&self.sounds.music, 0.0);
+            let s = &self.sounds;
+            self.ambience = [&s.wind, &s.lava, &s.torch, &s.heartbeat].map(|snd| ctx.audio.play_loop(snd, 0.0));
+        }
+        let in_game = matches!(self.phase, Phase::Playing);
+        if let Some(m) = &self.music {
+            m.set_volume(self.settings.music * master * if in_game { 0.55 } else { 1.0 });
+        }
+        let cam = ctx.camera.position;
+        let (mut lava, mut torch) = (0.0f32, 0.0f32);
+        if let (true, Some(map)) = (playing, &self.map) {
+            for (lo, hi) in &map.lava {
+                let d = cam.clamp(*lo, *hi).distance(cam);
+                lava = lava.max(1.0 - d / 14.0);
+            }
+            for (pos, _) in &map.torches {
+                torch = torch.max(1.0 - pos.distance(cam) / 7.0);
+            }
+        }
+        let low_health = playing && self.pred.alive && self.pred.health <= 30;
+        let wind = if playing { 0.1 } else { 0.0 };
+        let volumes = [wind, lava.max(0.0) * 0.45, torch.max(0.0) * 0.3, if low_health { 0.55 } else { 0.0 }];
+        for (l, v) in self.ambience.iter().zip(volumes) {
+            if let Some(l) = l {
+                l.set_volume(v * master);
+            }
+        }
+    }
 
     fn handle_input(&mut self, ctx: &mut Context) {
         let input = ctx.input.clone();
@@ -922,7 +1022,7 @@ impl ClientGame {
         cmd.view_tick = self.render_tick() as f32;
         let before = self.pred.weapon.current;
         self.prev_pred = self.pred;
-        let ev = simulate(self.my_id, &mut self.pred, &cmd, &self.move_cfg, &map.world, TICK_DT);
+        let ev = simulate(self.my_id, &mut self.pred, &cmd, &self.move_cfg, &map, TICK_DT);
         if self.pred.weapon.current != before {
             self.last_weapon = before;
         }
@@ -948,8 +1048,20 @@ impl ClientGame {
         if let Some(shot) = ev.weapon.shot {
             let def = shot.weapon.def();
             ctx.audio.play(self.sounds.fire(shot.weapon, shot.alt), 0.55);
-            self.anim.kick = 1.0;
+            // Heavier guns kick the viewmodel harder and shake the screen.
+            self.anim.kick = (def.recoil / 0.03).clamp(0.5, 2.2);
             self.punch += def.recoil * 0.6;
+            let shake = match (shot.weapon, shot.alt) {
+                (WeaponKind::Shotgun, _) => 0.38,
+                (WeaponKind::Flak, _) | (WeaponKind::Railgun, false) => 0.3,
+                (WeaponKind::Rocket, true) => 0.42,
+                (WeaponKind::Rocket, false) => 0.25,
+                (WeaponKind::Hammer, _) => 0.15 + shot.power * 0.45,
+                (WeaponKind::Grenade, _) | (WeaponKind::Shock, _) => 0.14,
+                (WeaponKind::Machinegun, _) => 0.07,
+                _ => 0.0,
+            };
+            self.shake = (self.shake + shake).min(1.0);
             self.inspect_t = None;
             match shot.weapon {
                 WeaponKind::Hammer => self.slash_t = Some(0.0),
@@ -1013,7 +1125,7 @@ impl ClientGame {
                 }
                 if let Some(v) = self.visuals.as_mut() {
                     if shot.weapon != WeaponKind::Translocator {
-                        v.muzzle_flash(ctx, muzzle, shot.dir);
+                        v.muzzle_flash(ctx, muzzle, shot.dir, shot.weapon);
                     }
                 }
             } else if shot.alt {
@@ -1055,7 +1167,7 @@ impl ClientGame {
                         WeaponKind::Shock | WeaponKind::Lightning | WeaponKind::Railgun => v.beam(ctx, muzzle, to, shot.weapon),
                         _ => {
                             v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.9, 0.6));
-                            v.muzzle_flash(ctx, muzzle, shot.dir);
+                            v.muzzle_flash(ctx, muzzle, shot.dir, shot.weapon);
                         }
                     }
                     if shot.weapon != WeaponKind::Lightning {
@@ -1064,6 +1176,19 @@ impl ClientGame {
                         }
                     }
                 }
+            }
+        }
+        if ev.pad {
+            ctx.audio.play(&self.sounds.jumppad, 0.7);
+        }
+        if let Some((from, to, yaw)) = ev.teleported {
+            // Face the exit and skip the interpolation smear.
+            self.yaw = yaw;
+            self.prev_pred.mv.pos = to;
+            ctx.audio.play(&self.sounds.teleport, 0.7);
+            if let Some(v) = self.visuals.as_mut() {
+                v.teleport_flash(ctx, from);
+                v.teleport_flash(ctx, to);
             }
         }
         if ev.weapon.dry_fire {
@@ -1087,6 +1212,9 @@ impl ClientGame {
         }
         if let Some(v) = ev.mv.landed {
             self.anim.land = (v / 8.0).clamp(0.2, 1.0);
+            if v > 7.0 {
+                self.shake = (self.shake + (v - 7.0) / 12.0).min(0.6);
+            }
             ctx.audio.play(&self.sounds.land, (v / 12.0).clamp(0.1, 0.8));
         }
         if self.pred.mv.on_ground && !ev.mv.jumped {
@@ -1188,8 +1316,14 @@ impl ClientGame {
             self.prev_pred.weapon.recoil_index + (self.pred.weapon.recoil_index - self.prev_pred.weapon.recoil_index) * alpha;
         let (rp, ry) = recoil_offset(self.pred.weapon.current, recoil_index);
         self.punch *= (-dt * 18.0).exp();
-        let mut view_yaw = self.yaw + ry * 0.5;
-        let mut view_pitch = (self.pitch + rp * 0.5 + self.punch).clamp(-1.55, 1.55);
+        // Screen shake: smooth noise scaled by trauma squared.
+        self.shake = (self.shake - dt * 1.6).max(0.0);
+        let amount = self.shake * self.shake * self.settings.shake;
+        let t = self.clock as f32;
+        let noise = |f: f32, o: f32| (t * f + o).sin() * 0.6 + (t * f * 2.13 + o * 1.7).sin() * 0.4;
+        let (shake_yaw, shake_pitch) = (noise(31.0, 0.0) * amount * 0.035, noise(37.0, 5.0) * amount * 0.035);
+        let mut view_yaw = self.yaw + ry * 0.5 + shake_yaw;
+        let mut view_pitch = (self.pitch + rp * 0.5 + self.punch + shake_pitch).clamp(-1.55, 1.55);
         if let Some(r) = spectated {
             eye = r.pos + Vec3::Y * if r.ducked { CROUCH_EYE } else { STAND_EYE };
             view_yaw = r.yaw;
@@ -1255,7 +1389,7 @@ impl ClientGame {
                 *acc += speed * dt;
                 if *acc > 2.0 {
                     *acc = 0.0;
-                    ctx.audio.play_at(self.sounds.step.get(), r.pos, 0.6);
+                    play_world(ctx, self.map.as_ref(), self.sounds.step.get(), r.pos, 0.6);
                 }
             }
         }
@@ -1349,8 +1483,11 @@ impl ClientGame {
         let spectating = self.spectate.map(|id| self.name_of(id));
         let view = HudView {
             my_id: self.my_id,
+            eye: ctx.camera.position,
+            yaw: ctx.camera.yaw,
             alive: self.pred.alive,
             health: self.pred.health,
+            armor: self.pred.armor,
             weapon: w.current,
             mag: w.mags[w.current.index()],
             reserve: w.reserves[w.current.index()],
@@ -1476,7 +1613,7 @@ impl ClientGame {
         let s = g.s;
         let size = g.size();
         g.ui.rect(0.0, 0.0, size.x, size.y, [0.0, 0.0, 0.0, 0.5]);
-        let (pw, ph) = (440.0 * s, 560.0 * s);
+        let (pw, ph) = (440.0 * s, 650.0 * s);
         let (x, y0) = (size.x * 0.5 - pw * 0.5, size.y * 0.5 - ph * 0.5);
         g.panel(x, y0, pw, ph);
         let ix = x + 24.0 * s;
@@ -1503,7 +1640,7 @@ impl ClientGame {
         if menu::settings_steppers(&mut g, ix, y, iw, &mut self.settings) {
             self.settings.save();
         }
-        y += 230.0 * s;
+        y += 318.0 * s;
         let label = if self.hosted.is_some() { "END GAME" } else { "DISCONNECT" };
         if g.button(ix, y, iw, 38.0 * s, label) {
             leave = true;
@@ -1558,6 +1695,7 @@ impl Game for ClientGame {
         self.receive(ctx);
         self.handle_input(ctx);
         self.hud.update(dt);
+        self.update_audio(ctx);
 
         match &mut self.phase {
             Phase::Showcase { t, orbit, dist, focus } => {
@@ -1668,4 +1806,12 @@ impl Drop for ClientGame {
             stop.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Play a sound in the world, muffled when a wall is between it and you.
+fn play_world(ctx: &mut Context, map: Option<&Map>, sound: &Sound, pos: Vec3, volume: f32) {
+    let cam = ctx.camera.position;
+    let back = (cam - pos).normalize_or_zero() * 0.3;
+    let blocked = map.is_some_and(|m| pos.distance(cam) > 0.5 && m.world.trace_ray(cam, pos + back).hit());
+    ctx.audio.play_at_muffled(sound, pos, volume, if blocked { 0.85 } else { 0.0 });
 }

@@ -1933,8 +1933,8 @@ dependencies = [
 
 [[package]]
 name = "rust_engine"
-version = "0.5.0"
-source = "git+https://github.com/JokiiiBoy/Rust-Engine?branch=main#9337478848b4ee55a3dfaab845e0c6a985892392"
+version = "0.6.0"
+source = "git+https://github.com/JokiiiBoy/Rust-Engine?branch=main#2df8de8e658e1231c5a0cde63a4244879c5f571e"
 dependencies = [
  "anyhow",
  "bincode",

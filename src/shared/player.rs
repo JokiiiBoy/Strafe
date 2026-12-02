@@ -1,6 +1,7 @@
 //! Player state, user commands and the per-tick simulation step.
 
 use super::movement::{pmove, MoveConfig, MoveEvents, MoveInput, MoveState};
+use super::map::Map;
 use super::weapons::{step_weapon, FireMode, WeaponEvents, WeaponInput, WeaponKind, WeaponState, HAMMER_JUMP};
 use rust_engine::collision::CollisionWorld;
 use rust_engine::glam::Vec3;
@@ -43,12 +44,26 @@ pub struct PlayerState {
     pub yaw: f32,
     pub pitch: f32,
     pub health: i32,
+    /// Absorbs two thirds of incoming damage while it lasts.
+    #[serde(default)]
+    pub armor: i32,
     pub alive: bool,
 }
 
 impl Default for PlayerState {
     fn default() -> Self {
-        Self { mv: MoveState::default(), weapon: WeaponState::default(), yaw: 0.0, pitch: 0.0, health: 100, alive: false }
+        Self { mv: MoveState::default(), weapon: WeaponState::default(), yaw: 0.0, pitch: 0.0, health: 100, armor: 0, alive: false }
+    }
+}
+
+impl PlayerState {
+    /// Apply damage, letting armor soak up two thirds of it. Returns the
+    /// damage dealt (health + armor lost).
+    pub fn take_damage(&mut self, damage: i32) -> i32 {
+        let soaked = (damage * 2 / 3).min(self.armor).max(0);
+        self.armor -= soaked;
+        self.health -= damage - soaked;
+        damage
     }
 }
 
@@ -56,6 +71,35 @@ impl Default for PlayerState {
 pub struct SimEvents {
     pub mv: MoveEvents,
     pub weapon: WeaponEvents,
+    /// Touched a jump pad this tick.
+    pub pad: bool,
+    /// Went through a teleporter: (from, to, new yaw).
+    pub teleported: Option<(Vec3, Vec3, f32)>,
+}
+
+/// Jump pads and teleporters. Part of the shared simulation, so they're
+/// predicted on the client exactly like movement.
+fn touch_triggers(ps: &mut PlayerState, map: &Map, ev: &mut SimEvents) {
+    let half = ps.mv.half_extents();
+    let lo = ps.mv.pos - Vec3::new(half.x, 0.0, half.z);
+    let hi = ps.mv.pos + Vec3::new(half.x, half.y * 2.0, half.z);
+    let touching = |min: Vec3, max: Vec3| lo.cmplt(max).all() && hi.cmpgt(min).all();
+    if let Some(pad) = map.pads.iter().find(|p| touching(p.min, p.max)) {
+        // Only the first touch counts as an event (you may overlap it for a tick or two).
+        ev.pad = ps.mv.vel.y < pad.vel.y * 0.9;
+        ps.mv.vel = pad.vel;
+        ps.mv.on_ground = false;
+    }
+    if let Some(t) = map.teleports.iter().find(|t| touching(t.min, t.max)) {
+        let from = ps.mv.pos;
+        // Keep your speed, now heading the way the exit faces.
+        let speed = Vec3::new(ps.mv.vel.x, 0.0, ps.mv.vel.z).length();
+        let (s, c) = t.yaw.sin_cos();
+        ps.mv.pos = t.dest;
+        ps.mv.vel = Vec3::new(s * speed, ps.mv.vel.y.max(0.0), -c * speed);
+        ps.yaw = t.yaw;
+        ev.teleported = Some((from, t.dest, t.yaw));
+    }
 }
 
 /// Strip movement and attacks from a command (pre-round freeze). Client and
@@ -75,7 +119,8 @@ pub fn speed_scale(ps: &PlayerState) -> f32 {
 }
 
 /// Run one tick of a player's simulation. Identical on client and server.
-pub fn simulate(id: u8, ps: &mut PlayerState, cmd: &UserCmd, cfg: &MoveConfig, world: &CollisionWorld, dt: f32) -> SimEvents {
+pub fn simulate(id: u8, ps: &mut PlayerState, cmd: &UserCmd, cfg: &MoveConfig, map: &Map, dt: f32) -> SimEvents {
+    let world = &map.world;
     let mut ev = SimEvents::default();
     if !ps.alive {
         return ev;
@@ -92,6 +137,7 @@ pub fn simulate(id: u8, ps: &mut PlayerState, cmd: &UserCmd, cfg: &MoveConfig, w
     };
     let scale = speed_scale(ps);
     ev.mv = pmove(&mut ps.mv, &input, scale, cfg, world, dt);
+    touch_triggers(ps, map, &mut ev);
     let winput = WeaponInput {
         attack: cmd.has(buttons::ATTACK),
         alt: cmd.has(buttons::ALT),

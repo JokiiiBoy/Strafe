@@ -20,9 +20,9 @@ Cargo downloads Rust-Engine automatically from its public repository. The first 
 
 The game opens to the **main menu**:
 
-- **Host game**: pick a mode, number of bots and skill, a server name and an optional password. Friends on your network see it in their server browser. Others join with your IP.
+- **Host game**: pick a mode, a map (or all maps in rotation), number of bots and skill, a server name and an optional password. Friends on your network see it in their server browser. Others join with your IP.
 - **Find servers**: lists servers on your LAN automatically, plus servers you've joined before, with ping. Or type an address under *Direct connect*.
-- **Settings**: name, sensitivity (CS scale), FOV, volume. Saved to `~/.config/strafe/settings.cfg`.
+- **Settings**: name, sensitivity (CS scale), FOV, volume, music volume, screen shake, retro filter. Saved to `~/.config/strafe/settings.cfg`.
 
 ![Main menu](docs/menu.png) ![Server browser](docs/browser.png)
 
@@ -59,14 +59,14 @@ The dedicated server has an **admin console**. Type into the terminal:
 | `kick <name or #id>` | |
 | `bots <n>` | add or remove bots (bots also leave automatically to make room for players) |
 | `mode ffa\|tdm\|rounds` | switch game mode live |
-| `map <file>` / `map default` | change map live (clients download it automatically) |
+| `map <name or file>` | change map live: `arena`, `foundry` or a `.map` file (clients download it automatically) |
 | `restart` | restart the match |
 | `password [pw]` | set or clear the password |
 | `set <key> <value>` | change any server.cfg setting live (e.g. `set airaccel 12`, `set gravity 8`); players' movement updates instantly |
 | `plugins` / `plugins reload` | list or reload Lua plugins |
 | `quit` | |
 
-**Plugins.** Drop Lua scripts into `plugins/` to add chat commands, game modes and announcements. Two come enabled (`welcome.lua` with `!help !stats !time !top`, and killing-spree banners); `plugins/examples/` has low gravity, instagib and vampire mods to copy in. Plugins run sandboxed (no file or OS access). The whole API is in [`plugins/README.md`](plugins/README.md):
+**Plugins.** Drop Lua scripts into `plugins/` to add chat commands, game modes and announcements. Two come enabled (`welcome.lua` with `!help !stats !time !top`, and bonus points for ending a killing spree); `plugins/examples/` has low gravity, instagib and vampire mods to copy in. Plugins run sandboxed (no file or OS access). The whole API is in [`plugins/README.md`](plugins/README.md):
 
 ```lua
 strafe.on("chat", function(p, text)
@@ -192,11 +192,13 @@ Arena weapons in the spirit of Quake and UT2003. Nothing reloads: every gun hold
 | 5 | Rocket Launcher | rocket, 100 damage with splash | **3 rockets in a spread** | **rocket jump**: shoot your feet while jumping. You take 40% of your own splash damage |
 | 6 | Grenade Launcher | bouncing grenade, 2.5 s fuse | – | explodes on contact with players |
 | 7 | Shock Rifle | instant beam, 45 damage | slow energy ball | **shock combo**: shoot your ball with the beam for a huge 150-damage blast |
-| 8 | Lightning Gun | continuous beam, 160 damage/s | – | short range (32 m), no spread |
+| 8 | Lightning Gun | continuous beam, 140 damage/s | – | short range (32 m), no spread |
 | 9 | **Railgun** | piercing rail, 85 damage (headshot ×2) | zoom (2 levels) | goes **through players** and thin walls. Noscopes work |
 | 0 / T | Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
 
 Explosions, shotgun blasts and the hammer knock everyone around, including you, so they double as movement tools.
+
+Heavy guns kick the view and shake the screen (turn it down under *Settings → Screen shake*), muzzle flashes are colored per weapon, explosions throw sparks and debris and leave scorch marks, and red markers around the crosshair show where hits come from.
 
 ![Weapons in action](docs/action.png)
 
@@ -205,8 +207,9 @@ Explosions, shotgun blasts and the hammer knock everyone around, including you, 
 You spawn with the Impact Hammer, Machinegun and Translocator. Everything else lies around the map, Quake style:
 - rockets on mid, the shock rifle on top of the rune tower, the railgun in the sniper nest, the lightning gun on the catwalk, grenades by the surf ramp, and the shotgun and flak cannon on the floor near the wallbang panels.
 - health packs (+25) are spread around, and **mega health** (+100, up to 200, slowly wears off) sits on the surf start platform.
+- **armor**: shards (+50, up to 150) and **heavy armor** (+100, up to 200). Armor soaks up two thirds of the damage you take until it runs out.
 
-Picking up a weapon you don't have switches to it, and picking it up again refills its ammo. Weapons come back after 15 s, health after 20 s and mega after 45 s. Place items in your own maps with `item shotgun|flak|rocket|grenade|shock|lightning|rail|mg|health|mega x y z`. Servers can set `loadout all` to give everyone every weapon instead.
+Picking up a weapon you don't have switches to it, and picking it up again refills its ammo. Weapons come back after 15 s, health after 20 s, armor after 25 s, heavy armor after 40 s and mega after 45 s. Place items in your own maps with `item shotgun|flak|rocket|grenade|shock|lightning|rail|mg|health|mega|armor|heavyarmor x y z`. Servers can set `loadout all` to give everyone every weapon instead.
 
 Your own rockets, flak, grenades, shock balls and translocator discs appear the instant you fire, and translocator teleports happen instantly on your screen. The server fast-forwards your projectiles by your ping so the two match up.
 
@@ -216,7 +219,14 @@ Spread, shotgun pellets and flak chunks are deterministic per shot, so the trace
 
 ### Sound
 
-Every sound is synthesized when the game starts (no audio files): resonant filters, FM synthesis, saturation and a room reverb. Most weapons have several variations so rapid fire doesn't repeat the same sample, footsteps vary, and weapon, health and mega pickups each have their own sound.
+Every sound is synthesized when the game starts (no audio files): resonant filters, FM synthesis, saturation and a room reverb. Most weapons have several variations so rapid fire doesn't repeat the same sample, footsteps vary, and weapon, health, armor and mega pickups each have their own sound.
+
+- **Music**: a moody looping track in the menu and, quieter, in game (*Settings → Music*).
+- **Ambience**: wind, the rumble and bubbling of nearby lava, crackling torches, and a heartbeat when you're low on health.
+- **Positional sound**: distant sounds are duller and sounds behind walls are muffled, and a tiny delay between your ears makes direction easy to hear.
+- **Announcements**: FIRST BLOOD, multi-kills (DOUBLE, MULTI, MEGA, MONSTER KILL for kills within 3 s) and killing sprees every 5 kills (KILLING SPREE, RAMPAGE, DOMINATING, UNSTOPPABLE, GODLIKE), each with its own stinger.
+
+Want to hear them outside the game? `STRAFE_DUMP_SOUNDS=sounds cargo test --release dump_sounds` writes every sound as a WAV file.
 
 ## Trickshots and scoring
 
@@ -252,6 +262,15 @@ Winning a round gives the whole team +50.
 
 Test bad connections with `--lag 100 --loss 5`.
 
+## Maps
+
+| Map | |
+|---|---|
+| **Arena** (default) | big open stone arena: rune tower, sniper nest, catwalk, surf ridge, lava pit, a jump pad up to the catwalk and a teleporter from the east wall to the sniper nest |
+| **Foundry** | compact and vertical: a lava channel with two bridges, jump pads up to the furnace (heavy armor on top), railgun and rocket balconies, and teleporters linking opposite corners |
+
+Pick one in *Host game*, with `--map foundry`, or set a rotation (`maps arena,foundry` in `server.cfg`, or `--maps arena,foundry`) to switch map after every match. Bots know to cross lava on the bridges.
+
 ## Making maps
 
 Maps are plain text built from convex brushes. See [`maps/arena.map`](maps/arena.map) and the format notes in [`src/shared/map.rs`](src/shared/map.rs):
@@ -267,12 +286,14 @@ box   -12 0 -7  -11.8 2.6 -1     # thin panel: wallbang spot
 glow 0.25                        # self-lit brushes (0 = off)
 torch -39.6 3 0 1                # wall torch with flicker style 1
 lava 24 -1 -24  36 -0.4 -12      # lava volume: glows and burns
+jumppad -24.6 0 -33.6  -23.4 0.3 -32.4   0 12 -7   # touch the box: launched with this velocity
+teleport 39 0 -1.2  39.9 2.8 1.2   -35 4.05 5 90    # touch the box: arrive at x y z facing yaw
 ambient 0.26                     # environment: ambient / sunlight / sky q_sky / fog r g b density
 spawn 8 0 24 -18                 # spawn for any mode
 spawn -20 0 -6 90 red            # team spawns for team modes
 ```
 
-Load it with `--map mymap.map`, the `map` server setting, or `map mymap.map` in the server console.
+Load it with `--map mymap.map`, the `map` server setting, or `map mymap.map` in the server console. Jump pads and teleporters run in the shared player simulation, so they're predicted on your screen with no delay.
 
 ## Code layout
 

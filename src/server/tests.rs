@@ -474,7 +474,7 @@ fn networked_prediction_matches_server() {
             buttons: b,
             ..Default::default()
         };
-        simulate(my_id, &mut predicted, &cmd, &move_cfg, &map.world, TICK_DT);
+        simulate(my_id, &mut predicted, &cmd, &move_cfg, &map, TICK_DT);
         cmds.push(cmd);
         let recent: Vec<UserCmd> = cmds.iter().rev().take(4).rev().copied().collect();
         sock.send(addr, &ClientMsg::Input { cmds: recent, ack_event: 0, client_time: 0.0, rtt_ms: 0 }).unwrap();
@@ -506,4 +506,121 @@ fn rewind_interpolates_history() {
     server.tick = 11;
     let r = server.rewind(10.25);
     assert!((r[0].1.x - 0.25).abs() < 1e-5);
+}
+
+#[test]
+fn first_blood_multi_kills_and_sprees_are_announced() {
+    use crate::shared::protocol::Announcement;
+    let mut server = duel();
+    let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+    let rail = shot_at(&server, 0, target, WeaponKind::Railgun, false);
+    for _ in 0..5 {
+        server.players[1].state.alive = true;
+        server.players[1].state.health = 10;
+        server.players[1].protected = 0.0;
+        server.fire(0, rail, server.tick as f32);
+        server.tick += 1;
+    }
+    let me = server.players[0].id;
+    let announced: Vec<Announcement> = server
+        .events
+        .iter()
+        .filter_map(|(_, _, e)| match e {
+            GameEvent::Announce { player, what } if *player == me => Some(*what),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced[0], Announcement::FirstBlood);
+    assert!(announced.contains(&Announcement::Multi(2)) && announced.contains(&Announcement::Multi(5)));
+    assert!(announced.contains(&Announcement::Spree(5)));
+    assert_eq!(Announcement::Multi(3).title(), "MULTI KILL");
+}
+
+#[test]
+fn armor_soaks_two_thirds_and_is_picked_up() {
+    let mut server = duel();
+    let k = server.map.items.iter().position(|it| it.kind == ItemKind::HeavyArmor).unwrap();
+    server.players[1].state.mv.pos = server.map.items[k].pos;
+    server.update_items();
+    assert_eq!(server.players[1].state.armor, 100);
+    server.players[1].state.mv.pos = Vec3::new(-14.0, 0.0, 30.0);
+    // A 90-damage hit: armor takes 60, health 30.
+    assert_eq!(server.players[1].state.take_damage(90), 90);
+    assert_eq!((server.players[1].state.health, server.players[1].state.armor), (70, 40));
+    // Armor runs out: the rest goes to health.
+    server.players[1].state.take_damage(90);
+    assert_eq!((server.players[1].state.health, server.players[1].state.armor), (20, 0));
+}
+
+#[test]
+fn jump_pad_and_teleporter_carry_players() {
+    use crate::shared::map::{Map, DEFAULT_MAP};
+    use crate::shared::player::{simulate, PlayerState, UserCmd};
+    let map = Map::parse(DEFAULT_MAP).unwrap();
+    let cfg = crate::shared::movement::MoveConfig::default();
+    let run = |start: Vec3, ticks: u32| {
+        let mut ps = PlayerState { alive: true, mv: MoveState { pos: start, ..Default::default() }, ..Default::default() };
+        let mut events = Vec::new();
+        for seq in 1..=ticks {
+            let cmd = UserCmd { seq, ..Default::default() };
+            let ev = simulate(1, &mut ps, &cmd, &cfg, &map, TICK_DT);
+            events.push((ev.pad, ev.teleported));
+        }
+        (ps, events)
+    };
+    // The pad launches you onto the north catwalk (top at y = 3).
+    let pad = map.pads[0];
+    let (ps, events) = run((pad.min + pad.max) * 0.5 - Vec3::Y * 0.1, TICK_RATE * 2);
+    assert_eq!(events.iter().filter(|e| e.0).count(), 1, "one pad event");
+    assert!(ps.mv.on_ground && (ps.mv.pos.y - 3.0).abs() < 0.05, "landed at {}", ps.mv.pos);
+    // Walking into the teleporter puts you on the sniper nest facing east.
+    let t = map.teleports[0];
+    let (ps, events) = run((t.min + t.max) * 0.5 - Vec3::Y * 1.0, 1);
+    let (_, to, yaw) = events[0].1.expect("teleported");
+    assert!(ps.mv.pos.distance(t.dest) < 0.1 && to == t.dest);
+    assert!((yaw - 90f32.to_radians()).abs() < 1e-4);
+}
+
+#[test]
+fn foundry_pads_reach_the_furnace() {
+    use crate::shared::map::{map_source, Map};
+    use crate::shared::player::{simulate, PlayerState, UserCmd};
+    let map = Map::parse(&map_source("foundry").unwrap()).unwrap();
+    let cfg = crate::shared::movement::MoveConfig::default();
+    assert_eq!(map.pads.len(), 2);
+    for pad in &map.pads {
+        let start = Vec3::new((pad.min.x + pad.max.x) * 0.5, 0.0, (pad.min.z + pad.max.z) * 0.5);
+        let mut ps = PlayerState { alive: true, mv: MoveState { pos: start, ..Default::default() }, ..Default::default() };
+        for seq in 1..=TICK_RATE * 2 {
+            simulate(1, &mut ps, &UserCmd { seq, ..Default::default() }, &cfg, &map, TICK_DT);
+        }
+        assert!(ps.mv.on_ground && (ps.mv.pos.y - 3.3).abs() < 0.05, "landed at {}", ps.mv.pos);
+    }
+}
+
+#[test]
+fn bots_cross_lava_on_a_bridge() {
+    use crate::server::bots::lava_detour;
+    use crate::shared::map::{map_source, Map};
+    let map = Map::parse(&map_source("foundry").unwrap()).unwrap();
+    // Straight across the channel: go via a bridge (x near +-14.5), entering from the north.
+    let [near, far] = lava_detour(&map, Vec3::new(-2.0, 0.0, -12.0), Vec3::new(-3.0, 0.0, 12.0)).expect("detour");
+    assert!((near.x.abs() - 14.5).abs() < 2.6 && near.z < -2.5 && far.z > 2.5, "{near} {far}");
+    // Same side of the channel: no detour.
+    assert!(lava_detour(&map, Vec3::new(-2.0, 0.0, -12.0), Vec3::new(10.0, 0.0, -20.0)).is_none());
+}
+
+#[test]
+fn bots_fight_on_foundry_without_drowning_in_lava() {
+    let cfg = ServerConfig { map_source: crate::shared::map::map_source("foundry").unwrap(), bots: 6, ..Default::default() };
+    let mut server = quiet_server(cfg);
+    server.set_bot_count(6);
+    for _ in 0..TICK_RATE * 120 {
+        server.tick();
+    }
+    let kills: u32 = server.players.iter().map(|p| p.kills as u32).sum();
+    let lava = server.events.iter().filter(|(_, _, e)| matches!(e, GameEvent::Died { .. })).count();
+    println!("foundry: {kills} kills, {lava} lava deaths");
+    assert!(kills >= 5, "bots should fight: {kills} kills");
+    assert!(lava * 3 <= kills as usize + 3, "too many lava deaths: {lava} vs {kills} kills");
 }

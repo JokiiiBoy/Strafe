@@ -4,6 +4,7 @@ use super::visuals::player_color;
 use crate::shared::protocol::{tricks, NetPlayer, RoundInfo};
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::weapons::WeaponKind;
+use rust_engine::glam::Vec3;
 use rust_engine::ui::{Color, Ui};
 
 pub struct KillFeedEntry {
@@ -25,6 +26,8 @@ pub struct HudState {
     pub hitmarker: f32,
     pub hitmarker_head: bool,
     pub damage_flash: f32,
+    /// Where recent damage came from (attacker position, fade 1..0).
+    pub damage_from: Vec<(Vec3, f32)>,
     pub popup: Option<(String, String, f32)>,
     pub banner: Option<(String, f32)>,
     pub killed_by: Option<String>,
@@ -42,6 +45,13 @@ impl HudState {
         }
         self.hitmarker = (self.hitmarker - dt).max(0.0);
         self.damage_flash = (self.damage_flash - dt * 1.5).max(0.0);
+        for d in &mut self.damage_from {
+            d.1 -= dt * 0.7;
+        }
+        self.damage_from.retain(|d| d.1 > 0.0);
+        if self.damage_from.len() > 6 {
+            self.damage_from.remove(0);
+        }
         if let Some(p) = &mut self.popup {
             p.2 -= dt;
             if p.2 <= 0.0 {
@@ -60,8 +70,12 @@ impl HudState {
 /// Everything the HUD needs to know this frame.
 pub struct HudView<'a> {
     pub my_id: u8,
+    /// Camera position and yaw (for the damage direction markers).
+    pub eye: Vec3,
+    pub yaw: f32,
     pub alive: bool,
     pub health: i32,
+    pub armor: i32,
     pub weapon: WeaponKind,
     pub mag: u16,
     pub reserve: u16,
@@ -212,6 +226,24 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
         }
     }
 
+    // ---- damage direction: red arcs around the crosshair pointing at attackers ----
+    if v.alive {
+        let fwd = Vec3::new(v.yaw.sin(), 0.0, -v.yaw.cos());
+        let right = Vec3::new(v.yaw.cos(), 0.0, v.yaw.sin());
+        let radius = 110.0 * s;
+        for &(from, a) in &hud.damage_from {
+            let rel = from - v.eye;
+            let angle = rel.dot(right).atan2(rel.dot(fwd));
+            for k in -3i32..=3 {
+                let t = angle + k as f32 * 0.07;
+                let fade = a.min(1.0) * (1.0 - k.abs() as f32 * 0.18);
+                let (px, py) = (cx + t.sin() * radius, cy - t.cos() * radius);
+                let sz = 7.0 * s;
+                ui.rect(px - sz * 0.5, py - sz * 0.5, sz, sz, [1.0, 0.15, 0.1, 0.85 * fade]);
+            }
+        }
+    }
+
     // ---- hitmarker ----
     if hud.hitmarker > 0.0 {
         let a = (hud.hitmarker / 0.25).min(1.0);
@@ -254,6 +286,15 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     if v.alive {
         let fx = cx - 150.0 * s;
         draw_face(ui, fx, by + 9.0 * s, 5.0 * s, v.health);
+        if v.armor > 0 {
+            // Armor: a little shield and the number, left of the face.
+            let ax0 = fx - 120.0 * s;
+            let col = if v.armor > 100 { [1.0, 0.45, 0.25, 0.95] } else { [0.95, 0.8, 0.35, 0.95] };
+            ui.rect(ax0, by + 17.0 * s, 16.0 * s, 18.0 * s, col);
+            ui.rect(ax0 + 3.0 * s, by + 35.0 * s, 10.0 * s, 4.0 * s, col);
+            ui.rect(ax0 + 4.0 * s, by + 21.0 * s, 8.0 * s, 10.0 * s, [0.17, 0.12, 0.08, 1.0]);
+            ui.text_shadow(ax0 + 22.0 * s, by + 18.0 * s, 24.0 * s, col, &format!("{}", v.armor));
+        }
         let hc = if v.health > 25 { AMBER } else { LOW };
         ui.text_shadow(fx + 52.0 * s, by + 14.0 * s, 32.0 * s, hc, &format!("{:>3}", v.health.max(0)));
 

@@ -188,7 +188,7 @@ impl Menu {
     fn host(&mut self, g: &mut Gui, settings: &mut Settings) -> MenuAction {
         let s = g.s;
         let (x, y0, pw) = (44.0 * s, 150.0 * s, 520.0 * s);
-        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 470.0 * s);
+        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 514.0 * s);
         let mut y = y0;
         g.label(x, y, 18.0, TEXT, "HOST GAME");
         y += 40.0 * s;
@@ -203,6 +203,16 @@ impl Menu {
             bx += bw + 8.0 * s;
         }
         y += 48.0 * s;
+        // Map: each built-in map, or all of them in rotation.
+        let mut choices: Vec<&str> = crate::shared::map::BUILTIN_MAPS.iter().map(|(n, _)| *n).collect();
+        choices.push("rotation");
+        let cur = choices.iter().position(|c| *c == settings.host_map).unwrap_or(0);
+        let d = g.stepper(x, y, pw, "MAP", &choices[cur].to_ascii_uppercase());
+        if d != 0 {
+            let n = choices.len() as i32;
+            settings.host_map = choices[(cur as i32 + d).rem_euclid(n) as usize].to_string();
+        }
+        y += 44.0 * s;
         match g.stepper(x, y, pw, "BOTS", &format!("{}", settings.host_bots)) {
             -1 => settings.host_bots = settings.host_bots.saturating_sub(1),
             1 => settings.host_bots = (settings.host_bots + 1).min(15),
@@ -307,7 +317,7 @@ impl Menu {
     fn settings(&mut self, g: &mut Gui, settings: &mut Settings) -> MenuAction {
         let s = g.s;
         let (x, y0, pw) = (44.0 * s, 150.0 * s, 520.0 * s);
-        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 320.0 * s);
+        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 400.0 * s);
         g.label(x, y0, 18.0, TEXT, "SETTINGS");
         if settings_steppers(g, x, y0 + 44.0 * s, pw, settings) {
             settings.save();
@@ -317,7 +327,7 @@ impl Menu {
     }
 }
 
-/// Sensitivity / FOV / volume rows. Returns true if anything changed.
+/// Settings rows (308 px tall at scale 1). Returns true if anything changed.
 pub fn settings_steppers(g: &mut Gui, x: f32, y: f32, w: f32, settings: &mut Settings) -> bool {
     let s = g.s;
     let mut changed = false;
@@ -336,12 +346,22 @@ pub fn settings_steppers(g: &mut Gui, x: f32, y: f32, w: f32, settings: &mut Set
         settings.volume = (settings.volume + d as f32 * 0.1).clamp(0.0, 1.0);
         changed = true;
     }
-    let d = g.stepper(x, y + 132.0 * s, w, "RETRO FILTER", if settings.retro { "ON" } else { "OFF" });
+    let d = g.stepper(x, y + 132.0 * s, w, "MUSIC", &format!("{:.0}%", settings.music * 100.0));
+    if d != 0 {
+        settings.music = (settings.music + d as f32 * 0.1).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let d = g.stepper(x, y + 176.0 * s, w, "SCREEN SHAKE", &format!("{:.0}%", settings.shake * 100.0));
+    if d != 0 {
+        settings.shake = (settings.shake + d as f32 * 0.25).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let d = g.stepper(x, y + 220.0 * s, w, "RETRO FILTER", if settings.retro { "ON" } else { "OFF" });
     if d != 0 {
         settings.retro = !settings.retro;
         changed = true;
     }
-    let d = g.stepper(x, y + 176.0 * s, w, "PIXEL SIZE", &format!("{}x", settings.pixel_size));
+    let d = g.stepper(x, y + 264.0 * s, w, "PIXEL SIZE", &format!("{}x", settings.pixel_size));
     if d != 0 {
         settings.pixel_size = (settings.pixel_size as i32 + d).clamp(1, 6) as u32;
         changed = true;

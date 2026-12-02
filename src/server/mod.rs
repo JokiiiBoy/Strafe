@@ -16,7 +16,7 @@ use crate::shared::protocol::{
 };
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::projectile::{advance, translocate_destination, Detonation, ProjState};
-use crate::shared::protocol::NetProjectile;
+use crate::shared::protocol::{Announcement, NetProjectile};
 use crate::shared::weapons::{
     spread_dirs, AltMode, Explosion, FireMode, ProjectileKind, Shot, WeaponKind, WeaponState, HAMMER_DAMAGE, HAMMER_PUSH, SHOCK_COMBO,
 };
@@ -74,6 +74,11 @@ struct Player {
     chat_wait: f32,
     /// Fractional decay of health above 100 (mega health).
     overheal: f32,
+    /// Kills in quick succession (multi-kills) and when the last one was (server tick).
+    multi: u8,
+    last_kill: u32,
+    /// Kills since this player last died.
+    spree: u16,
 }
 
 /// A rocket, grenade, shock ball or translocator disc in flight.
@@ -104,6 +109,8 @@ pub struct Server {
     time_left: f32,
     round: Round,
     team_scores: [i32; 2],
+    /// Whether anyone has scored a kill yet this match.
+    first_blood: bool,
     quit: bool,
     projectiles: Vec<Projectile>,
     next_projectile: u16,
@@ -160,6 +167,7 @@ impl Server {
             rng: 0x1234_5678,
             round: Round { phase: RoundPhase::Warmup, timer: 0.0, number: 0, wins: [0; 2] },
             team_scores: [0; 2],
+            first_blood: false,
             quit: false,
             projectiles: Vec::new(),
             next_projectile: 1,
@@ -258,6 +266,7 @@ impl Server {
             kills: p.kills,
             deaths: p.deaths,
             health: p.state.health,
+            armor: p.state.armor,
             alive: p.state.alive,
             bot: p.bot.is_some(),
             pos: p.state.mv.pos,
@@ -311,6 +320,11 @@ impl Server {
                 Action::Say(text) => self.push_event(GameEvent::Message { to: None, text }),
                 Action::Tell(id, text) => self.push_event(GameEvent::Message { to: Some(id), text }),
                 Action::Banner(text) => self.push_event(GameEvent::Banner { text }),
+                Action::SetArmor(id, a) => {
+                    if let Some(i) = find(self, id) {
+                        self.players[i].state.armor = a.clamp(0, 999);
+                    }
+                }
                 Action::SetHealth(id, hp) => {
                     if let Some(i) = find(self, id) {
                         if self.players[i].state.alive {
@@ -406,6 +420,7 @@ impl Server {
         p.state.health = 0;
         p.deaths += 1;
         p.score -= 50;
+        p.spree = 0;
         p.respawn = if rounds { f32::INFINITY } else { RESPAWN_TIME };
         let id = p.id;
         log::info!("{} died ({cause})", p.name);
@@ -451,6 +466,8 @@ impl Server {
                         ItemKind::Weapon(w) => !p.weapon.owns(w) || p.weapon.mags[w.index()] < w.def().mag,
                         ItemKind::Health => p.health < 100,
                         ItemKind::Mega => p.health < 200,
+                        ItemKind::Armor => p.armor < 150,
+                        ItemKind::HeavyArmor => p.armor < 200,
                     }
                 }
             });
@@ -469,6 +486,8 @@ impl Server {
                 }
                 ItemKind::Health => st.health = (st.health + 25).min(100),
                 ItemKind::Mega => st.health = (st.health + 100).min(200),
+                ItemKind::Armor => st.armor = (st.armor + 50).min(150),
+                ItemKind::HeavyArmor => st.armor = (st.armor + 100).min(200),
             }
             self.items[k] = item.kind.respawn_time();
             let id = self.players[i].id;
@@ -515,6 +534,9 @@ impl Server {
             burn: 0.0,
             chat_wait: 0.0,
             overheal: 0.0,
+            multi: 0,
+            last_kill: 0,
+            spree: 0,
         });
         let i = self.players.len() - 1;
         if self.cfg.mode == GameMode::Rounds && matches!(self.round.phase, RoundPhase::Live | RoundPhase::Ended) {
@@ -555,9 +577,14 @@ impl Server {
             .collect();
         let mut best = (f32::MIN, 0);
         for (s, spawn) in spawns.iter().enumerate() {
+            // Spawns an enemy can see count as much closer: no spawn kills.
+            let eye = spawn.pos + Vec3::Y * 1.6;
             let d = others
                 .iter()
-                .map(|(o, enemy)| o.distance(spawn.pos) * if *enemy { 1.0 } else { 4.0 })
+                .map(|(o, enemy)| {
+                    let seen = *enemy && !self.map.world.trace_ray(*o + Vec3::Y * 1.6, eye).hit();
+                    o.distance(spawn.pos) * if *enemy { 1.0 } else { 4.0 } * if seen { 0.4 } else { 1.0 }
+                })
                 .fold(100.0, f32::min)
                 + self.rand() * 4.0;
             if d > best.0 {
@@ -575,7 +602,7 @@ impl Server {
                 weapon.current = want;
             }
         }
-        p.state = PlayerState { mv: MoveState { pos: spawn.pos, ..Default::default() }, weapon, yaw: spawn.yaw, pitch: 0.0, health: 100, alive: true };
+        p.state = PlayerState { mv: MoveState { pos: spawn.pos, ..Default::default() }, weapon, yaw: spawn.yaw, pitch: 0.0, health: 100, armor: 0, alive: true };
         p.last_yaw = spawn.yaw;
         p.yaw_history.clear();
         p.respawn = 0.0;
@@ -831,7 +858,27 @@ impl Server {
         self.hook("match_end", |lua| {
             Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&name)?), Value::String(lua.create_string(team.name())?)]))
         });
+        // Next map in the rotation, if there is one.
+        if let Some(next) = self.next_rotation_map() {
+            match crate::shared::map::map_source(&next).and_then(|s| self.load_map(&s)) {
+                Ok(()) => {
+                    log::info!("next map: {}", self.map.name);
+                    return;
+                }
+                Err(e) => log::warn!("rotation: {e}"),
+            }
+        }
         self.restart();
+    }
+
+    /// The map after the current one in the rotation.
+    fn next_rotation_map(&self) -> Option<String> {
+        let list = &self.cfg.rotation;
+        if list.is_empty() {
+            return None;
+        }
+        let here = list.iter().position(|m| crate::shared::map::map_source(m).is_ok_and(|s| s == self.cfg.map_source));
+        Some(list[here.map_or(0, |i| (i + 1) % list.len())].clone())
     }
 
     /// Reset scores and start a fresh match.
@@ -843,6 +890,11 @@ impl Server {
         }
         self.team_scores = [0; 2];
         self.time_left = self.cfg.match_time;
+        self.first_blood = false;
+        for p in &mut self.players {
+            p.spree = 0;
+            p.multi = 0;
+        }
         self.round = Round { phase: RoundPhase::Warmup, timer: 0.0, number: 0, wins: [0; 2] };
         for i in 0..self.players.len() {
             self.respawn(i);
@@ -990,12 +1042,7 @@ impl Server {
                 None => "usage: mode <ffa|tdm|rounds>".into(),
             },
             "map" => {
-                let source = if arg.is_empty() || arg == "default" {
-                    Ok(crate::shared::map::DEFAULT_MAP.to_string())
-                } else {
-                    std::fs::read_to_string(arg)
-                };
-                match source.map_err(anyhow::Error::from).and_then(|s| self.load_map(&s)) {
+                match crate::shared::map::map_source(arg).and_then(|s| self.load_map(&s)) {
                     Ok(()) => format!("map: {}", self.map.name),
                     Err(e) => format!("map failed: {e}"),
                 }
@@ -1192,7 +1239,14 @@ impl Server {
         p.protected = (p.protected - TICK_DT).max(0.0);
 
         let id = p.id;
-        let ev = simulate(id, &mut p.state, &cmd, &self.cfg.move_cfg, &self.map.world, TICK_DT);
+        let ev = simulate(id, &mut p.state, &cmd, &self.cfg.move_cfg, &self.map, TICK_DT);
+        if ev.pad {
+            let pos = self.players[i].state.mv.pos;
+            self.push_event(GameEvent::Pad { player: id, pos });
+        }
+        if let Some((from, to, _)) = ev.teleported {
+            self.push_event(GameEvent::Teleport { player: id, from, to });
+        }
         if let Some(shot) = ev.weapon.shot {
             self.players[i].protected = 0.0;
             self.fire(i, shot, cmd.view_tick);
@@ -1267,7 +1321,7 @@ impl Server {
         if damage <= 0 {
             return false;
         }
-        self.players[v].state.health -= damage;
+        let damage = self.players[v].state.take_damage(damage);
         self.push_event(GameEvent::Hit { shooter: shooter_id, victim: victim_id, damage: damage as u16, headshot });
         if self.players[v].state.health <= 0 {
             self.kill(shooter, v, weapon, scoped, headshot, dist, extra);
@@ -1591,8 +1645,7 @@ impl Server {
             if damage <= 0 {
                 continue;
             }
-            let p = &mut self.players[j];
-            p.state.health -= damage;
+            let damage = self.players[j].state.take_damage(damage);
             self.push_event(GameEvent::Hit { shooter: owner, victim: id, damage: damage as u16, headshot: false });
             if self.players[j].state.health > 0 {
                 continue;
@@ -1611,6 +1664,29 @@ impl Server {
                     self.world_death(j, cause);
                 }
             }
+        }
+    }
+
+    /// First blood, multi-kills (kills within 3 s of each other) and sprees
+    /// (every 5 kills without dying).
+    fn announce_streaks(&mut self, k: usize, v: usize) {
+        let tick = self.tick;
+        let killer_id = self.players[k].id;
+        self.players[v].spree = 0;
+        let p = &mut self.players[k];
+        p.multi = if p.multi > 0 && tick.saturating_sub(p.last_kill) <= TICK_RATE * 3 { p.multi.saturating_add(1) } else { 1 };
+        p.last_kill = tick;
+        p.spree += 1;
+        let (multi, spree) = (p.multi, p.spree);
+        if !self.first_blood {
+            self.first_blood = true;
+            self.push_event(GameEvent::Announce { player: killer_id, what: Announcement::FirstBlood });
+        }
+        if multi >= 2 {
+            self.push_event(GameEvent::Announce { player: killer_id, what: Announcement::Multi(multi) });
+        }
+        if spree % 5 == 0 {
+            self.push_event(GameEvent::Announce { player: killer_id, what: Announcement::Spree(spree) });
         }
     }
 
@@ -1673,6 +1749,7 @@ impl Server {
         }
         log::info!("{} killed {} with {} {:?}", self.players[k].name, self.players[v].name, weapon.def().name, tricks::names(flags));
         self.push_event(GameEvent::Kill { killer: killer_id, victim: victim_id, weapon, tricks: flags, score });
+        self.announce_streaks(k, v);
         let (kv, vv) = (self.player_view(k), self.player_view(v));
         let names: Vec<String> = tricks::names(flags).into_iter().map(String::from).collect();
         self.hook("kill", |lua| {

@@ -36,6 +36,14 @@ pub struct LavaSurface {
     pub base_y: f32,
 }
 
+/// Animated glow on jump pads and teleporters: (base position, base scale, kind).
+pub struct TriggerGlow {
+    pub pos: Vec3,
+    pub scale: Vec3,
+    pub phase: f32,
+    pub portal: bool,
+}
+
 /// Brightness patterns, sampled 10 times per second: 'a' = dark, 'm' =
 /// normal, 'z' = double brightness.
 const LIGHT_STYLES: [&str; 8] = [
@@ -512,6 +520,42 @@ impl Visuals {
             };
             ctx.world.spawn((Transform::IDENTITY, MeshRenderer::new(handle, mat).without_shadows(), LavaSurface { base_y: 0.0 }, MapTag));
         }
+        // Jump pads: a metal base with glowing rings that pulse upward.
+        let base_mat = Material::color(0.25, 0.25, 0.27).with_metallic(0.7).with_roughness(0.4);
+        let ring = Material::color(0.15, 1.0, 0.3).unlit();
+        let disc = ctx.renderer.add_mesh(&Mesh::frustum(16, 1.0, 1.0));
+        for (k, pad) in map.pads.iter().enumerate() {
+            let center = (pad.min + pad.max) * 0.5;
+            let r = ((pad.max.x - pad.min.x).min(pad.max.z - pad.min.z) * 0.5).max(0.3);
+            let floor = Vec3::new(center.x, pad.min.y, center.z);
+            ctx.world.spawn((Transform::from_translation(floor + Vec3::Y * 0.04).with_scale(Vec3::new(r, 0.08, r)), MeshRenderer::new(disc, base_mat), MapTag));
+            for j in 0..3 {
+                let scale = Vec3::new(r * 0.85, 0.06, r * 0.85);
+                ctx.world.spawn((
+                    Transform::from_translation(floor),
+                    MeshRenderer::new(disc, ring).without_shadows(),
+                    TriggerGlow { pos: floor, scale, phase: j as f32 / 3.0 + k as f32 * 0.37, portal: false },
+                    MapTag,
+                ));
+            }
+            ctx.world.spawn((Transform::from_translation(floor + Vec3::Y * 0.5), PointLight { color: Vec3::new(0.3, 1.0, 0.45), intensity: 9.0, range: 5.0 }, MapTag));
+        }
+        // Teleporters: a shimmering field filling the trigger box.
+        let field = Material::color(0.55, 0.35, 1.0).unlit();
+        for (k, t) in map.teleports.iter().enumerate() {
+            let center = (t.min + t.max) * 0.5;
+            let size = (t.max - t.min).max(Vec3::splat(0.05));
+            for j in 0..2 {
+                let scale = size * Vec3::new(0.9, 0.95, 0.9);
+                ctx.world.spawn((
+                    Transform::from_translation(center).with_scale(scale),
+                    MeshRenderer::new(self.meshes.cube, field).without_shadows(),
+                    TriggerGlow { pos: center, scale, phase: j as f32 * 0.5 + k as f32 * 0.21, portal: true },
+                    MapTag,
+                ));
+            }
+            ctx.world.spawn((Transform::from_translation(center), PointLight { color: Vec3::new(0.6, 0.4, 1.0), intensity: 10.0, range: 6.0 }, MapTag));
+        }
         // Old-school lighting; maps can override it (ambient/sunlight/sky/fog).
         let env = &map.env;
         let l = &mut ctx.lighting;
@@ -962,6 +1006,38 @@ impl Visuals {
                 let at = Transform::from_translation(pos + Vec3::Y * (0.7 + bob)).with_rotation(spin).with_uniform_scale(1.3);
                 self.display_weapon(ctx, 1000 + slot, w, at, visible);
             }
+            ItemKind::Armor | ItemKind::HeavyArmor => {
+                let key = 2000 + slot;
+                let heavy = kind == ItemKind::HeavyArmor;
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.displays.entry(key) {
+                    // A little armored vest: chest plate, shoulder pads, glowing trim.
+                    let (plate, trim) = if heavy { (srgb(0.6, 0.12, 0.08), srgb(1.0, 0.45, 0.2)) } else { (srgb(0.62, 0.52, 0.18), srgb(1.0, 0.85, 0.35)) };
+                    let mut m = Mesh::default();
+                    m.append(&Mesh::tapered_box(Vec3::new(0.32, 0.38, 0.16), Vec2::new(0.4, 0.2), Vec2::ZERO), Mat4::IDENTITY, plate);
+                    for x in [-0.2, 0.2] {
+                        m.append(&Mesh::beveled_box(Vec3::new(0.14, 0.08, 0.2), 0.02), Mat4::from_translation(Vec3::new(x, 0.17, 0.0)), plate);
+                    }
+                    m.add_box(Vec3::new(0.0, 0.05, -0.085), Vec3::new(0.2, 0.04, 0.01), Quat::IDENTITY, trim);
+                    m.add_box(Vec3::new(0.0, -0.06, -0.085), Vec3::new(0.16, 0.04, 0.01), Quat::IDENTITY, trim);
+                    let h = ctx.renderer.add_mesh(&m);
+                    let light = if heavy { Vec3::new(1.0, 0.4, 0.2) } else { Vec3::new(1.0, 0.85, 0.4) };
+                    let e = ctx.world.spawn((
+                        Transform::IDENTITY,
+                        MeshRenderer::new(h, Material::color(1.0, 1.0, 1.0).with_metallic(0.6).with_roughness(0.35)),
+                        PointLight { color: light, intensity: 4.0, range: 3.5 },
+                    ));
+                    slot.insert((e, None));
+                }
+                let (e, _) = self.displays[&key];
+                let scale = if heavy { 1.3 } else { 1.0 };
+                if let Ok((t, r)) = ctx.world.query_one_mut::<(&mut Transform, &mut MeshRenderer)>(e) {
+                    *t = Transform::from_translation(pos + Vec3::Y * (0.6 + bob)).with_rotation(spin).with_uniform_scale(scale);
+                    r.visible = visible;
+                }
+                if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(e) {
+                    l.intensity = if visible { 4.0 } else { 0.0 };
+                }
+            }
             ItemKind::Health | ItemKind::Mega => {
                 let key = 2000 + slot;
                 if !self.displays.contains_key(&key) {
@@ -998,7 +1074,31 @@ impl Visuals {
     }
 
     /// Fireball, smoke and a light flash. The shock combo is a purple blast.
-    pub fn explosion(&mut self, ctx: &mut Context, pos: Vec3, radius: f32, combo: bool) {
+    pub fn explosion(&mut self, ctx: &mut Context, pos: Vec3, radius: f32, combo: bool, ground: Option<(Vec3, Vec3)>) {
+        // Scorch mark on the surface it went off against.
+        if let Some((at, normal)) = ground {
+            let mark = Material::color(0.03, 0.025, 0.02).with_roughness(1.0);
+            let rot = Quat::from_rotation_arc(Vec3::Z, normal.normalize_or(Vec3::Y)) * Quat::from_rotation_z(self.rand() * 3.0);
+            let size = radius * 0.45;
+            let e = ctx.world.spawn((
+                Transform::from_translation(at + normal * 0.005).with_rotation(rot).with_scale(Vec3::new(size, size * 0.8, 0.006)),
+                MeshRenderer::new(self.meshes.cube, mark).without_shadows(),
+            ));
+            self.push_decal(ctx, e);
+        }
+        // Hot sparks and stone debris thrown out, bouncing off the level.
+        let hot = Material { base_color: if combo { Vec4::new(0.85, 0.6, 1.0, 1.0) } else { Vec4::new(1.0, 0.8, 0.35, 1.0) }, ..Default::default() }.unlit();
+        let rock = Material::color(0.18, 0.15, 0.12).with_roughness(1.0);
+        for k in 0..14 {
+            let dir = Vec3::new(self.rand() - 0.5, self.rand() * 0.9 + 0.1, self.rand() - 0.5).normalize_or(Vec3::Y);
+            let spark = k < 8;
+            let speed = if spark { 7.0 + self.rand() * 6.0 } else { 3.0 + self.rand() * 3.0 };
+            let size = if spark { 0.03 } else { 0.05 + self.rand() * 0.05 };
+            let spin = Vec3::new(self.rand() * 20.0, self.rand() * 20.0, 5.0);
+            let r = MeshRenderer::new(if spark { self.meshes.sphere } else { self.meshes.cube }, if spark { hot } else { rock }).without_shadows();
+            let life = if spark { 0.35 + self.rand() * 0.3 } else { 1.2 + self.rand() * 0.6 };
+            self.spawn_effect(ctx, (Transform::from_translation(pos + dir * 0.2).with_uniform_scale(size), r), life, EffectKind::Shell { vel: dir * speed, spin });
+        }
         let (core, light) = if combo {
             (Vec4::new(0.8, 0.5, 1.0, 1.0), Vec3::new(0.7, 0.4, 1.0))
         } else {
@@ -1154,7 +1254,7 @@ impl Visuals {
             self.tracer(ctx, muzzle, e, Vec3::new(1.0, 0.85, 0.5));
         }
         if let Some(&first) = ends.first() {
-            self.muzzle_flash(ctx, muzzle, (first - muzzle).normalize_or(Vec3::NEG_Z));
+            self.muzzle_flash(ctx, muzzle, (first - muzzle).normalize_or(Vec3::NEG_Z), WeaponKind::Shotgun);
         }
     }
 
@@ -1185,24 +1285,50 @@ impl Visuals {
         self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, m).without_shadows()), 0.06, EffectKind::Static);
     }
 
-    /// Star-shaped muzzle flash facing along `dir`, with a light.
-    pub fn muzzle_flash(&mut self, ctx: &mut Context, at: Vec3, dir: Vec3) {
-        let hot = Material { base_color: Vec4::new(1.0, 0.82, 0.45, 1.0), ..Default::default() }.unlit();
-        let core = Material { base_color: Vec4::new(1.0, 0.97, 0.85, 1.0), ..Default::default() }.unlit();
+    /// Star-shaped muzzle flash facing along `dir`, with a light; colored
+    /// and sized per weapon.
+    pub fn muzzle_flash(&mut self, ctx: &mut Context, at: Vec3, dir: Vec3, weapon: WeaponKind) {
+        let (color, size) = match weapon {
+            WeaponKind::Shotgun => (Vec3::new(1.0, 0.8, 0.4), 1.8),
+            WeaponKind::Flak => (Vec3::new(1.0, 0.55, 0.2), 1.6),
+            WeaponKind::Rocket => (Vec3::new(1.0, 0.6, 0.3), 1.4),
+            WeaponKind::Grenade => (Vec3::new(1.0, 0.7, 0.35), 1.1),
+            WeaponKind::Shock => (Vec3::new(0.75, 0.45, 1.0), 1.2),
+            WeaponKind::Lightning => (Vec3::new(0.6, 0.85, 1.0), 0.8),
+            WeaponKind::Railgun => (Vec3::new(0.4, 1.0, 0.5), 1.3),
+            _ => (Vec3::new(1.0, 0.82, 0.45), 1.0),
+        };
+        let hot = Material { base_color: color.extend(1.0), ..Default::default() }.unlit();
+        let core = Material { base_color: (color * 0.3 + Vec3::splat(0.7)).extend(1.0), ..Default::default() }.unlit();
         let face = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize_or(Vec3::NEG_Z));
         let roll = self.rand() * std::f32::consts::PI;
-        for k in 0..3 {
-            let r = face * Quat::from_rotation_z(roll + k as f32 * 1.047);
-            let t = Transform::from_translation(at + dir * 0.04).with_rotation(r).with_scale(Vec3::new(0.2, 0.025, 0.02));
-            self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, hot).without_shadows()), 0.04, EffectKind::Static);
+        let spikes = if size > 1.3 { 4 } else { 3 };
+        for k in 0..spikes {
+            let r = face * Quat::from_rotation_z(roll + k as f32 * std::f32::consts::PI / spikes as f32);
+            let len = 0.2 * size * (0.8 + self.rand() * 0.4);
+            let t = Transform::from_translation(at + dir * 0.04).with_rotation(r).with_scale(Vec3::new(len, 0.025 * size, 0.02));
+            self.spawn_effect(ctx, (t, MeshRenderer::new(self.meshes.cube, hot).without_shadows()), 0.045, EffectKind::Static);
         }
-        let t = Transform::from_translation(at + dir * 0.06).with_rotation(face).with_scale(Vec3::new(0.06, 0.06, 0.16));
+        let t = Transform::from_translation(at + dir * 0.06 * size).with_rotation(face).with_scale(Vec3::new(0.06, 0.06, 0.16) * size);
         self.spawn_effect(
             ctx,
-            (t, MeshRenderer::new(self.meshes.sphere, core).without_shadows(), PointLight { color: Vec3::new(1.0, 0.7, 0.35), intensity: 12.0, range: 6.0 }),
-            0.045,
+            (t, MeshRenderer::new(self.meshes.sphere, core).without_shadows(), PointLight { color, intensity: 12.0 * size, range: 6.0 * size }),
+            0.05,
             EffectKind::FadeLight,
         );
+        // Heavy guns puff smoke out of the barrel.
+        if size >= 1.4 {
+            let smoke = Material::color(0.4, 0.38, 0.36).with_roughness(1.0);
+            for _ in 0..2 {
+                let vel = dir * (1.0 + self.rand()) + Vec3::Y * 0.3;
+                self.spawn_effect(
+                    ctx,
+                    (Transform::from_translation(at + dir * 0.1).with_uniform_scale(0.04), MeshRenderer::new(self.meshes.sphere, smoke).without_shadows()),
+                    0.5,
+                    EffectKind::Puff { age: 0.0, life: 0.5, from: 0.05, to: 0.18, vel },
+                );
+            }
+        }
     }
 
     pub fn impact(&mut self, ctx: &mut Context, at: Vec3, normal: Vec3) {
@@ -1212,11 +1338,7 @@ impl Visuals {
             Transform::from_translation(at + normal * 0.004).with_rotation(rot).with_scale(Vec3::new(0.07, 0.07, 0.005)),
             MeshRenderer::new(self.meshes.cube, mark).without_shadows(),
         ));
-        self.impacts.push_back(e);
-        while self.impacts.len() > 96 {
-            let old = self.impacts.pop_front().unwrap();
-            let _ = ctx.world.despawn(old);
-        }
+        self.push_decal(ctx, e);
         let spark = Material { base_color: Vec4::new(1.0, 0.85, 0.5, 1.0), ..Default::default() }.unlit();
         self.spawn_effect(
             ctx,
@@ -1224,6 +1346,13 @@ impl Visuals {
             0.06,
             EffectKind::Static,
         );
+        // A couple of sparks skipping off the surface.
+        for _ in 0..2 {
+            let jitter = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5);
+            let vel = (normal + jitter).normalize_or(normal) * (3.0 + self.rand() * 3.0);
+            let r = MeshRenderer::new(self.meshes.sphere, spark).without_shadows();
+            self.spawn_effect(ctx, (Transform::from_translation(at + normal * 0.05).with_uniform_scale(0.018), r), 0.25, EffectKind::Shell { vel, spin: Vec3::ZERO });
+        }
         // Dust puffs drifting off the surface.
         for _ in 0..2 {
             let jitter = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5) * 0.4;
@@ -1235,6 +1364,15 @@ impl Visuals {
                 life,
                 EffectKind::Puff { age: 0.0, life, from: 0.04, to: 0.16, vel: (normal + jitter) * 0.8 },
             );
+        }
+    }
+
+    /// Keep a bounded number of decals (bullet holes, scorch marks).
+    fn push_decal(&mut self, ctx: &mut Context, e: Entity) {
+        self.impacts.push_back(e);
+        while self.impacts.len() > 128 {
+            let old = self.impacts.pop_front().unwrap();
+            let _ = ctx.world.despawn(old);
         }
     }
 
@@ -1265,6 +1403,19 @@ impl Visuals {
         }
         for (_, (t, lava)) in ctx.world.query_mut::<(&mut Transform, &LavaSurface)>() {
             t.translation.y = lava.base_y + (time * 0.8).sin() * 0.03;
+        }
+        for (_, (t, g)) in ctx.world.query_mut::<(&mut Transform, &TriggerGlow)>() {
+            let u = (time * 0.9 + g.phase).fract();
+            if g.portal {
+                // Two layers breathing in and out of phase, slowly turning.
+                let k = 0.85 + 0.15 * (u * std::f32::consts::TAU).sin();
+                t.scale = g.scale * Vec3::new(k, 1.0, k);
+                t.rotation = Quat::from_rotation_y(time * 0.6 + g.phase * 3.0);
+            } else {
+                // Rings rise off the pad and shrink away.
+                t.translation = g.pos + Vec3::Y * (0.1 + u * 1.6);
+                t.scale = g.scale * (1.0 - u * 0.6);
+            }
         }
     }
 

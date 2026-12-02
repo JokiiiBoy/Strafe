@@ -36,8 +36,68 @@ pub struct Bot {
     last_pos: Vec3,
     burst: f32,
     want: WeaponKind,
+    /// Distance to the enemy we were fighting last tick (picks the weapon).
+    enemy_dist: Option<f32>,
+    /// Points to pass on the way to `target` (both ends of a bridge over lava).
+    waypoints: Vec<Vec3>,
     yaw: f32,
     pitch: f32,
+}
+
+/// If walking straight from `from` to `to` crosses lava at floor level,
+/// the best place to cross instead: the near and far ends of solid ground
+/// over the lava (a bridge).
+pub fn lava_detour(map: &Map, from: Vec3, to: Vec3) -> Option<[Vec3; 2]> {
+    for &(lo, hi) in &map.lava {
+        if from.y > hi.y + 2.0 && to.y > hi.y + 2.0 {
+            continue; // both well above it
+        }
+        // Segment vs the lava's footprint (2D slab test).
+        let d = Vec2::new(to.x - from.x, to.z - from.z);
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        for (o, dd, a, b) in [(from.x, d.x, lo.x, hi.x), (from.z, d.y, lo.z, hi.z)] {
+            if dd.abs() < 1e-6 {
+                if o < a || o > b {
+                    t0 = 2.0;
+                }
+                continue;
+            }
+            let (ta, tb) = ((a - o) / dd, (b - o) / dd);
+            t0 = t0.max(ta.min(tb));
+            t1 = t1.min(ta.max(tb));
+        }
+        if t0 > t1 {
+            continue;
+        }
+        // Sample along the lava's long axis for solid ground above the surface.
+        let along_x = hi.x - lo.x >= hi.z - lo.z;
+        let (start, end) = if along_x { (lo.x, hi.x) } else { (lo.z, hi.z) };
+        let mid_other = if along_x { (lo.z + hi.z) * 0.5 } else { (lo.x + hi.x) * 0.5 };
+        let mut best: Option<(f32, Vec3)> = None;
+        let mut a = start + 0.5;
+        while a < end {
+            let (x, z) = if along_x { (a, mid_other) } else { (mid_other, a) };
+            let top = Vec3::new(x, hi.y + 3.0, z);
+            let tr = map.world.trace_ray(top, Vec3::new(x, lo.y - 0.5, z));
+            // A walkable bridge: near the floor, not the inside of a tall block.
+            if tr.hit() && !tr.start_solid && tr.end.y > hi.y - 0.05 && tr.end.y < hi.y + 1.5 {
+                let p = Vec3::new(x, tr.end.y, z);
+                let cost = p.distance(from) + p.distance(to);
+                if best.is_none_or(|b| cost < b.0) {
+                    best = Some((cost, p));
+                }
+            }
+            a += 1.0;
+        }
+        return best.map(|(_, p)| {
+            // Step onto the bridge from our side and off it on the far side.
+            let (near_edge, far_edge, mine) = if along_x { (lo.z, hi.z, from.z) } else { (lo.x, hi.x, from.x) };
+            let (a, b) = if mine < (near_edge + far_edge) * 0.5 { (near_edge - 1.0, far_edge + 1.0) } else { (far_edge + 1.0, near_edge - 1.0) };
+            let at = |c: f32| if along_x { Vec3::new(p.x, p.y, c) } else { Vec3::new(c, p.y, p.z) };
+            [at(a), at(b)]
+        });
+    }
+    None
 }
 
 fn angles_to(d: Vec3) -> (f32, f32) {
@@ -67,6 +127,8 @@ impl Bot {
             last_pos: Vec3::ZERO,
             burst: 0.0,
             want: WeaponKind::Machinegun,
+            enemy_dist: None,
+            waypoints: Vec::new(),
             yaw: 0.0,
             pitch: 0.0,
         }
@@ -102,6 +164,7 @@ impl Bot {
         let i = (self.rand() * n as f32) as usize % n;
         self.target = if i < map.spawns.len() { map.spawns[i].pos } else { map.items[i - map.spawns.len()].pos };
         self.target_time = 0.0;
+        self.waypoints.clear();
     }
 
     pub fn think(
@@ -121,7 +184,24 @@ impl Bot {
         }
         // Use the preferred weapon if owned and loaded, else the best one we have.
         let has = |w: WeaponKind| me.weapon.owns(w) && (w.def().mag == 0 || me.weapon.mags[w.index()] > 0 || me.weapon.reserves[w.index()] > 0);
-        let want = if has(self.want) {
+        // In a fight, use the right tool for the range; otherwise the favorite.
+        let for_range = self.enemy_dist.and_then(|d| {
+            let order: &[WeaponKind] = if d < 5.0 {
+                &[WeaponKind::Shotgun, WeaponKind::Flak, WeaponKind::Lightning, WeaponKind::Rocket, WeaponKind::Machinegun]
+            } else if d < 26.0 {
+                &[WeaponKind::Rocket, WeaponKind::Flak, WeaponKind::Lightning, WeaponKind::Shock, WeaponKind::Railgun, WeaponKind::Shotgun, WeaponKind::Machinegun]
+            } else {
+                &[WeaponKind::Railgun, WeaponKind::Shock, WeaponKind::Machinegun, WeaponKind::Rocket]
+            };
+            // Favor the bot's own preference if it suits the range.
+            if order.contains(&self.want) && has(self.want) {
+                return Some(self.want);
+            }
+            order.iter().copied().find(|w| has(*w))
+        });
+        let want = if let Some(w) = for_range {
+            w
+        } else if has(self.want) {
             self.want
         } else {
             [
@@ -166,6 +246,7 @@ impl Bot {
             self.strafe_timer = 0.3 + self.rand() * 0.7;
         }
 
+        self.enemy_dist = best.map(|b| b.0);
         if let Some((dist, id, aim)) = best {
             if self.enemy != Some(id) {
                 self.enemy = Some(id);
@@ -237,7 +318,19 @@ impl Bot {
             if Vec2::new(to.x, to.z).length() < 1.5 || self.target_time > 12.0 || self.target == Vec3::ZERO {
                 self.new_target(map);
             }
-            let (yaw, _) = angles_to(self.target - me.mv.pos);
+            // Don't walk into lava: go via a bridge when the way is blocked.
+            let mut goal = self.target;
+            if let Some(&w) = self.waypoints.first() {
+                if Vec2::new(w.x - me.mv.pos.x, w.z - me.mv.pos.z).length() < 1.0 {
+                    self.waypoints.remove(0);
+                }
+            } else if let Some(path) = lava_detour(map, me.mv.pos, self.target) {
+                self.waypoints = path.to_vec();
+            }
+            if let Some(&w) = self.waypoints.first() {
+                goal = w;
+            }
+            let (yaw, _) = angles_to(goal - me.mv.pos);
             let turn = 5.0 * TICK_DT;
             self.yaw += wrap(yaw - self.yaw).clamp(-turn, turn);
             self.pitch *= 0.9;
