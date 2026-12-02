@@ -15,6 +15,16 @@ When the browser asks a server for its info, it sends a random number. An offici
 
 So a certificate copied to another machine is useless without that server's secret key, and nobody can fake the badge without your master key. The check happens again when you join (the HUD says *OFFICIAL*).
 
+## Running the commands
+
+`strafe` in this guide means the game's program. It isn't on your `PATH` until you install it, so either install it once:
+
+```bash
+cargo install --path .          # from the Strafe folder; puts `strafe` in ~/.cargo/bin
+```
+
+or run it from the Strafe folder with `cargo run --release --` in front, e.g. `cargo run --release -- keygen master.key`, or call the built binary directly: `./target/release/strafe keygen master.key`.
+
 ## 1. Make your master key (once)
 
 ```bash
