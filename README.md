@@ -21,7 +21,7 @@ Cargo downloads Rust-Engine automatically from its public repository. The first 
 The game opens to the **main menu**:
 
 - **Host game**: pick a mode, a map (or all maps in rotation), number of bots and skill, a server name and an optional password. Friends on your network see it in their server browser. Others join with your IP.
-- **Find servers**: lists servers on your LAN automatically, plus servers you've joined before, with ping. Or type an address under *Direct connect*.
+- **Find servers**: lists internet servers from the master server, servers on your LAN and servers you've joined before, with ping. **Official servers** show a gold `[OFFICIAL]` badge and come first; modded servers are tagged `[MODS]`. Or type an address under *Direct connect*.
 - **Settings**: name, sensitivity (CS scale), FOV, volume, music volume, screen shake, retro filter. Saved to `~/.config/strafe/settings.cfg`.
 
 ![Main menu](docs/menu.png) ![Server browser](docs/browser.png)
@@ -57,6 +57,9 @@ The dedicated server has an **admin console**. Type into the terminal:
 | `status` | list players with team, score and ping |
 | `say <message>` | message everyone |
 | `kick <name or #id>` | |
+| `ban <name, #id or ip> [minutes] [reason]` / `unban <ip>` / `bans` | bans are saved (by IP) and survive restarts; 0 minutes = forever |
+| `flags` | players the anticheat flagged, and why |
+| `demo` | the demo being recorded (with `demos <folder>`) |
 | `bots <n>` | add or remove bots (bots also leave automatically to make room for players) |
 | `mode ffa\|tdm\|rounds` | switch game mode live |
 | `map <name or file>` | change map live: `arena`, `foundry` or a `.map` file (clients download it automatically) |
@@ -252,6 +255,17 @@ A kill is worth 100 points, plus a bonus for every trick (tricks stack):
 
 Winning a round gives the whole team +50.
 
+## Official servers and anticheat
+
+Full guide for running them: [`OFFICIAL.md`](OFFICIAL.md).
+
+![Server browser with an official server](docs/official.png)
+
+- **Official servers** carry a certificate signed with the game owner's master key. The browser checks it with a signed challenge every time (so the badge can't be copied or faked) and shows `[OFFICIAL]`. They run vanilla: no mods or plugins, default movement, anticheat kicking, every match recorded. Tools: `strafe keygen`, `strafe sign-server`.
+- **Master server** (`strafe --master`): the internet server list. Servers send heartbeats; the master queries each one back before listing it.
+- **Anticheat on every server**: the server is authoritative (clients only send inputs), plus a one-command-per-tick limit (no speedhacks), input validation, enemies out of sight not being sent at all (wallhacks see nothing), aim-snap and headshot-ratio detection, persistent bans and logs.
+- **Demos**: servers record matches (`demos <folder>`, always on for official servers); `strafe --demo FILE` replays one, through any player's eyes or with a free camera.
+
 ## Modding
 
 STRAFE is built to be modded. Full guide: [`MODDING.md`](MODDING.md).
@@ -320,12 +334,16 @@ src/
 │   ├── player.rs      UserCmd, PlayerState, simulate(), hitboxes
 │   ├── rules.rs       teams, game modes, round phases
 │   ├── protocol.rs    network messages, trick flags
+│   ├── official.rs    official server certificates (Ed25519)
+│   ├── demo.rs        demo recording format
 │   └── map.rs         map parser
 ├── server/
 │   ├── mod.rs         simulation, game modes, lag-compensated hits, scoring, admin console
 │   ├── config.rs      server.cfg settings
 │   ├── plugins.rs     Lua plugin runtime and API
 │   ├── mods.rs        mod folders: maps, scripts, weapons.cfg, downloadable content
+│   ├── anticheat.rs   speedhack/input checks, visibility culling, aim stats, bans
+│   ├── master.rs      master server (internet server list)
 │   ├── bots.rs        bot AI
 │   └── tests.rs
 └── client/
@@ -339,8 +357,9 @@ src/
     ├── hud.rs         crosshair, scope, kill feed, team scores, scoreboard
     ├── hudmods.rs     client-side Lua HUD mods
     ├── content.rs     mod content download, cache and PNG/WAV/OBJ decoding
+    ├── demo_view.rs   demo playback
     └── sounds.rs      synthesizer: filters, FM, reverb, sound banks
-deploy/                server.cfg, systemd service, install script, Dockerfile
+deploy/                server.cfg, systemd services (server, master), install script, Dockerfile
 ```
 
-`cargo test` runs the movement, weapon, ballistics, map, config, bot-match, team-round and networking tests.
+`cargo test` runs the movement, weapon, ballistics, map, config, bot-match, team-round, networking, modding, anticheat, official-certificate, master-server and demo tests.

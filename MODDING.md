@@ -12,7 +12,7 @@ cargo run --release -- --host --mods example --map pit
 mkdir -p ~/.config/strafe/hud && cp hud-examples/minimal.lua ~/.config/strafe/hud/
 ```
 
-Official servers run without mods (see the README).
+Official servers run without mods (see [OFFICIAL.md](OFFICIAL.md)); HUD mods work everywhere.
 
 ## Server mods
 

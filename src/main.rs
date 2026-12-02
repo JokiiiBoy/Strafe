@@ -22,6 +22,13 @@ USAGE:
     strafe --connect HOST[:PORT]          join a server (skips the menu)
     strafe --server [OPTIONS]             run a dedicated server (no window)
     strafe --showcase                     model viewer: characters and animations
+    strafe --demo FILE                    watch a recorded demo (servers record with `demos`)
+
+OFFICIAL SERVERS (see OFFICIAL.md):
+    strafe --master [--port N]            run a master server (internet server list, UDP 27950)
+    strafe keygen FILE                    make a key (master key or server key)
+    strafe sign-server --master FILE --server-key FILE --name NAME [--days N] [--out FILE]
+                                          issue an official server certificate
 
 SERVER OPTIONS (--host / --server):
     --config FILE       load settings from a server.cfg file (see deploy/server.cfg)
@@ -58,6 +65,7 @@ struct Args {
     password: String,
     host: bool,
     showcase: bool,
+    demo: Option<String>,
     dedicated: bool,
     server_settings: Vec<(String, String)>,
     bots: Option<usize>,
@@ -84,6 +92,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--connect" | "-c" => a.connect = Some(val()?),
             "--host" => a.host = true,
             "--showcase" => a.showcase = true,
+            "--demo" => a.demo = Some(val()?),
             "--server" => a.dedicated = true,
             "--password" => {
                 let v = val()?;
@@ -174,7 +183,59 @@ fn run_dedicated(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `strafe keygen` / `strafe sign-server`: official server keys and certificates.
+fn run_tool(argv: &[String]) -> anyhow::Result<bool> {
+    use shared::official as off;
+    match argv.first().map(String::as_str) {
+        Some("keygen") => {
+            let path = argv.get(1).ok_or_else(|| anyhow::anyhow!("usage: strafe keygen FILE"))?;
+            let key = off::generate_key()?;
+            off::save_key(path, &key)?;
+            println!("wrote secret key to {path} (keep it private)");
+            println!("public key: {}", off::to_hex(key.verifying_key().as_bytes()));
+            Ok(true)
+        }
+        Some("sign-server") => {
+            let mut opts = std::collections::HashMap::new();
+            let mut it = argv[1..].iter();
+            while let Some(k) = it.next() {
+                let v = it.next().ok_or_else(|| anyhow::anyhow!("{k} needs a value"))?;
+                opts.insert(k.trim_start_matches('-').to_string(), v.clone());
+            }
+            let need = |k: &str| opts.get(k).cloned().ok_or_else(|| anyhow::anyhow!("missing --{k}"));
+            let master = off::load_key(&need("master")?)?;
+            let server = off::load_key(&need("server-key")?)?;
+            let name = need("name")?;
+            anyhow::ensure!(!name.is_empty() && name.len() <= 40, "--name must be 1-40 characters (it's the server's name in browsers)");
+            let days: u64 = opts.get("days").map_or(Ok(365), |d| d.parse())?;
+            let expires = server::anticheat::now_unix() + days * 86_400;
+            let cert = off::Certificate::issue(&master, server.verifying_key().to_bytes(), &name, expires);
+            let out = opts.get("out").cloned().unwrap_or_else(|| "server.cert".into());
+            std::fs::write(&out, cert.to_text())?;
+            println!("wrote {out}: \"{name}\", valid for {days} days");
+            println!("clients must trust master key {}", off::to_hex(master.verifying_key().as_bytes()));
+            Ok(true)
+        }
+        Some("--master") | Some("master") => {
+            let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
+            let port = match argv.iter().position(|a| a == "--port") {
+                Some(i) => argv.get(i + 1).ok_or_else(|| anyhow::anyhow!("--port needs a value"))?.parse()?,
+                None => server::master::DEFAULT_MASTER_PORT,
+            };
+            let master = server::master::Master::bind(port)?;
+            println!("STRAFE master server on UDP port {port}");
+            master.run(Arc::new(AtomicBool::new(false)));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if run_tool(&argv)? {
+        return Ok(());
+    }
     let args = parse_args()?;
     let level = if args.dedicated { "info" } else { "warn" };
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).try_init();
@@ -197,7 +258,9 @@ fn main() -> anyhow::Result<()> {
         settings.volume = v;
     }
 
-    let startup = if args.showcase {
+    let startup = if let Some(path) = &args.demo {
+        Startup::Demo(path.clone())
+    } else if args.showcase {
         Startup::Showcase
     } else if let Some(host) = &args.connect {
         Startup::Connect { addr: resolve(host)?, password: args.password.clone() }

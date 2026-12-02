@@ -13,6 +13,8 @@ pub struct Settings {
     pub music: f32,
     /// Screen shake strength (0 = off, 1 = full).
     pub shake: f32,
+    /// Master server for the internet server list (host:port, "" = none).
+    pub master: String,
     /// Recently joined servers (host:port), newest first.
     pub recent: Vec<String>,
     pub host_name: String,
@@ -37,6 +39,7 @@ impl Default for Settings {
             sensitivity: 2.0,
             fov: 74.0,
             volume: 0.7,
+            master: option_env!("STRAFE_MASTER").unwrap_or("").to_string(),
             music: 0.35,
             shake: 1.0,
             recent: Vec::new(),
@@ -82,6 +85,7 @@ impl Settings {
                 "sensitivity" => s.sensitivity = v.parse().unwrap_or(s.sensitivity),
                 "fov" => s.fov = v.parse().unwrap_or(s.fov),
                 "volume" => s.volume = v.parse().unwrap_or(s.volume),
+                "master" => s.master = v.to_string(),
                 "music" => s.music = v.parse::<f32>().unwrap_or(s.music).clamp(0.0, 1.0),
                 "shake" => s.shake = v.parse::<f32>().unwrap_or(s.shake).clamp(0.0, 1.0),
                 "recent" => s.recent = v.split(',').filter(|a| !a.is_empty()).map(String::from).take(8).collect(),
@@ -106,11 +110,12 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nhost_mods={}\nretro={}\npixel_size={}\n",
+            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmaster={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nhost_mods={}\nretro={}\npixel_size={}\n",
             self.name,
             self.sensitivity,
             self.fov,
             self.volume,
+            self.master,
             self.music,
             self.shake,
             self.recent.join(","),

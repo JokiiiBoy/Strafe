@@ -1,0 +1,23 @@
+# systemd unit for a STRAFE master server (the internet server list).
+#   sudo install -m 755 target/release/strafe /opt/strafe/strafe
+#   sudo install -m 644 deploy/strafe-master.service /etc/systemd/system/
+#   sudo systemctl enable --now strafe-master
+# Open UDP 27950 in the firewall. See OFFICIAL.md.
+[Unit]
+Description=STRAFE master server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=strafe
+ExecStart=/opt/strafe/strafe --master --port 27950
+Restart=on-failure
+RestartSec=3
+StandardInput=null
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

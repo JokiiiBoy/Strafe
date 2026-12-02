@@ -30,7 +30,11 @@ pub struct BrowserEntry {
     pub info: ServerInfo,
     pub ping_ms: f32,
     pub lan: bool,
+    /// Verified official server (certificate + signed nonce).
+    pub official: bool,
 }
+
+pub use crate::shared::random_u32;
 
 pub struct Menu {
     pub screen: Screen,
@@ -42,6 +46,8 @@ pub struct Menu {
     pending: HashMap<u32, Instant>,
     query_timer: f32,
     nonce: u32,
+    /// Nonce of our last request to the master server.
+    list_nonce: u32,
 }
 
 const ID_NAME: u32 = 1;
@@ -71,6 +77,7 @@ impl Menu {
             servers: Vec::new(),
             pending: HashMap::new(),
             query_timer: 0.0,
+            list_nonce: 0,
             nonce: 1,
         }
     }
@@ -91,17 +98,39 @@ impl Menu {
                 targets.push((a, false));
             }
         }
+        // Internet servers from the master server.
+        if let Some(master) = resolve(&settings.master) {
+            self.list_nonce = random_u32();
+            let _ = socket.send(master, &ClientMsg::ListServers { nonce: self.list_nonce });
+        }
         for (addr, _) in targets {
-            self.nonce = self.nonce.wrapping_add(1);
+            // Random nonces: official servers sign them, so answers can't be replayed.
+            self.nonce = random_u32();
             self.pending.insert(self.nonce, Instant::now());
             let _ = socket.send(addr, &ClientMsg::Query { nonce: self.nonce });
         }
         self.pending.retain(|_, t| t.elapsed().as_secs_f32() < 5.0);
     }
 
+    /// The master server's list: ping every server on it.
+    pub fn on_server_list(&mut self, nonce: u32, servers: &[SocketAddr], socket: &mut NetSocket) {
+        if nonce != self.list_nonce || nonce == 0 {
+            return;
+        }
+        for &addr in servers.iter().take(512) {
+            self.nonce = random_u32();
+            self.pending.insert(self.nonce, Instant::now());
+            let _ = socket.send(addr, &ClientMsg::Query { nonce: self.nonce });
+        }
+    }
+
     /// Feed a server-info reply from the network.
     pub fn on_info(&mut self, from: SocketAddr, info: ServerInfo, settings: &Settings) {
-        let ping_ms = self.pending.get(&info.nonce).map_or(999.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        let Some(sent) = self.pending.get(&info.nonce) else { return }; // not an answer to us
+        let ping_ms = sent.elapsed().as_secs_f32() * 1000.0;
+        let official = info.official.as_ref().is_some_and(|p| {
+            p.verify(&crate::shared::official::trusted_keys(), info.nonce, &info.name, crate::server::anticheat::now_unix())
+        });
         let lan = !settings.recent.iter().any(|r| resolve(r) == Some(from));
         // The same server can answer on several addresses (loopback + LAN); keep one.
         let same = |s: &BrowserEntry| s.addr == from || (s.addr.port() == from.port() && s.info.name == info.name && s.info.map == info.map);
@@ -109,10 +138,12 @@ impl Menu {
             Some(e) => {
                 e.info = info;
                 e.ping_ms = ping_ms;
+                e.official = official;
             }
-            None => self.servers.push(BrowserEntry { addr: from, info, ping_ms, lan }),
+            None => self.servers.push(BrowserEntry { addr: from, info, ping_ms, lan, official }),
         }
-        self.servers.sort_by(|a, b| a.ping_ms.total_cmp(&b.ping_ms));
+        // Official servers first, then by ping.
+        self.servers.sort_by(|a, b| b.official.cmp(&a.official).then(a.ping_ms.total_cmp(&b.ping_ms)));
     }
 
     pub fn update(&mut self, dt: f32, socket: &mut NetSocket, settings: &Settings) {
@@ -289,7 +320,13 @@ impl Menu {
             let tag = if e.lan { "" } else { " *" };
             let modded = if e.info.mods.is_empty() { "" } else { " [MODS]" };
             let ty = y + 8.0 * s;
-            g.label(cols[0], ty, 12.0, color, &format!("{}{lock}{modded}{tag}", e.info.name));
+            if e.official {
+                // Gold badge for verified official servers.
+                g.ui.rect(x - 6.0 * s, y, 4.0 * s, row_h - 3.0 * s, [1.0, 0.75, 0.2, 1.0]);
+                g.label(cols[0], ty, 12.0, [1.0, 0.8, 0.3, 1.0], &format!("[OFFICIAL] {}{lock}", e.info.name));
+            } else {
+                g.label(cols[0], ty, 12.0, color, &format!("{}{lock}{modded}{tag}", e.info.name));
+            }
             g.label(cols[1], ty, 12.0, color, &e.info.map);
             g.label(cols[2], ty, 12.0, color, e.info.mode.short());
             g.label(cols[3], ty, 12.0, color, &format!("{}/{} +{}b", e.info.players, e.info.max_players, e.info.bots));

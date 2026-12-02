@@ -346,7 +346,7 @@ fn plugins_hook_into_the_server() {
 #[test]
 fn movement_changes_are_sent_to_clients() {
     let (mut server, addr, mut sock) = local_server(ServerConfig::default());
-    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "t".into(), password: String::new() }).unwrap();
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "t".into(), password: String::new(), nonce: 0 }).unwrap();
     for _ in 0..10 {
         pump(&mut server, &mut sock);
     }
@@ -403,7 +403,7 @@ fn browser_query_and_password() {
     let cfg = ServerConfig { name: "Test Server".into(), password: "hunter2".into(), bots: 2, ..Default::default() };
     let (mut server, addr, mut sock) = local_server(cfg);
     sock.send(addr, &ClientMsg::Query { nonce: 77 }).unwrap();
-    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "x".into(), password: "wrong".into() }).unwrap();
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "x".into(), password: "wrong".into(), nonce: 0 }).unwrap();
     let mut info = None;
     let mut rejected = None;
     for _ in 0..20 {
@@ -426,7 +426,7 @@ fn browser_query_and_password() {
 #[test]
 fn networked_prediction_matches_server() {
     let (mut server, addr, mut sock) = local_server(ServerConfig { bots: 2, ..Default::default() });
-    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "tester".into(), password: String::new() }).unwrap();
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "tester".into(), password: String::new(), nonce: 0 }).unwrap();
 
     let mut my_id = 0;
     let mut map = None;
@@ -633,7 +633,7 @@ fn modded_server_sends_weapons_and_content() {
     // The server thread uses the mod's weapons.
     assert_eq!(WeaponKind::Machinegun.def().name, "Pulse Rifle");
     sock.send(addr, &ClientMsg::Query { nonce: 1 }).unwrap();
-    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "modder".into(), password: String::new() }).unwrap();
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "modder".into(), password: String::new(), nonce: 0 }).unwrap();
     let (mut weapons, mut content, mut mods) = (String::new(), Vec::new(), Vec::new());
     for _ in 0..20 {
         for m in pump(&mut server, &mut sock) {
@@ -688,4 +688,188 @@ fn mod_weapons_change_damage_and_fire_modes() {
     .unwrap();
     // This thread still has vanilla weapons.
     assert_eq!(WeaponKind::Machinegun.def().name, "Machinegun");
+}
+
+#[test]
+fn speedhack_floods_are_throttled() {
+    let mut server = duel();
+    server.players[0].addr = Some("127.0.0.1:9".parse().unwrap()); // pretend human
+    let start = server.players[0].state.mv.pos;
+    // 200 commands of running forward arrive in one go.
+    let cmds: Vec<UserCmd> = (1..=200).map(|seq| UserCmd { seq, forward: 1, yaw: std::f32::consts::FRAC_PI_2, ..Default::default() }).collect();
+    server.players[0].pending.extend(cmds);
+    server.tick();
+    let moved = server.players[0].state.mv.pos.distance(start);
+    // At most 32 queued and 8 run this tick: far less than 200 ticks of running.
+    assert!(server.players[0].last_cmd <= 200 && moved < 1.0, "moved {moved} m in one tick");
+    assert!(server.players[0].aim.overflow >= 168);
+    // Garbage input is ignored.
+    server.players[0].pending.push_back(UserCmd { seq: 999, yaw: f32::NAN, ..Default::default() });
+    for _ in 0..40 {
+        server.tick();
+    }
+    assert!(server.players[0].aim.invalid >= 1 && server.players[0].state.mv.pos.is_finite());
+}
+
+#[test]
+fn enemies_behind_walls_are_not_sent() {
+    let mut server = duel();
+    server.players[0].addr = Some("127.0.0.1:9".parse().unwrap());
+    // South of the north lane's wall vs. inside the lane: no line of sight, 15 m apart.
+    server.players[0].state.mv.pos = Vec3::new(-20.0, 0.0, -20.0);
+    server.players[1].state.mv.pos = Vec3::new(-20.0, 0.0, -35.0);
+    assert!(server.visibility()[0][1], "enemy behind the wall should be hidden");
+    // In the open: sent.
+    server.players[1].state.mv.pos = Vec3::new(-20.0, 0.0, -2.0);
+    assert!(!server.visibility()[0][1]);
+    // Just seen: stays sent for a moment after ducking behind the wall (no flicker).
+    server.players[1].state.mv.pos = Vec3::new(-20.0, 0.0, -35.0);
+    assert!(!server.visibility()[0][1]);
+    server.tick += anticheat::VISIBLE_HOLD_TICKS + 1;
+    assert!(server.visibility()[0][1]);
+    // Close enough to hear: always sent.
+    server.players[1].state.mv.pos = Vec3::new(-20.0, 0.0, -29.5);
+    assert!(!server.visibility()[0][1]);
+}
+
+#[test]
+fn flagged_cheaters_are_kicked_and_banned() {
+    let bans = std::env::temp_dir().join(format!("strafe-test-bans-{}.txt", std::process::id())).to_string_lossy().to_string();
+    let mut server = quiet_server(ServerConfig { anticheat_kick: true, bans: bans.clone(), anticheat_log: String::new(), ..Default::default() });
+    server.set_bot_count(2);
+    let addr: SocketAddr = "10.1.2.3:27015".parse().unwrap();
+    server.players[0].bot = None;
+    server.players[0].addr = Some(addr);
+    for k in 0..12 {
+        for _ in 0..3 {
+            server.players[0].aim.record_view(Vec3::NEG_Z);
+        }
+        server.players[0].aim.record_view(if k % 2 == 0 { Vec3::X } else { Vec3::NEG_X });
+        server.players[0].aim.record_kill(true);
+    }
+    server.check_cheaters();
+    assert!(server.players.iter().all(|p| p.addr != Some(addr)), "cheater removed");
+    assert!(server.bans.check(addr.ip()).is_some_and(|b| b.reason.contains("anticheat")));
+    let _ = std::fs::remove_file(bans);
+}
+
+#[test]
+fn banned_players_cant_connect() {
+    let bans = std::env::temp_dir().join(format!("strafe-test-bans2-{}.txt", std::process::id())).to_string_lossy().to_string();
+    let (mut server, addr, mut sock) = local_server(ServerConfig { bans: bans.clone(), ..Default::default() });
+    server.bans.add("127.0.0.1".parse().unwrap(), 30, "griefer", "griefing");
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "griefer".into(), password: String::new(), nonce: 0 }).unwrap();
+    let mut rejected = None;
+    for _ in 0..20 {
+        for m in pump(&mut server, &mut sock) {
+            if let ServerMsg::Reject { reason } = m {
+                rejected = Some(reason);
+            }
+        }
+    }
+    assert!(rejected.is_some_and(|r| r.contains("banned") && r.contains("griefing")));
+    assert_eq!(server.command("unban 127.0.0.1"), "unbanned 127.0.0.1");
+    let _ = std::fs::remove_file(bans);
+}
+
+#[test]
+fn official_servers_prove_themselves_and_stay_vanilla() {
+    use crate::shared::official::{generate_key, save_key, Certificate};
+    let dir = std::env::temp_dir().join(format!("strafe-official-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| dir.join(f).to_string_lossy().to_string();
+    let master = generate_key().unwrap();
+    let server_key = generate_key().unwrap();
+    save_key(&p("server.key"), &server_key).unwrap();
+    let cert = Certificate::issue(&master, server_key.verifying_key().to_bytes(), "STRAFE Official #1", anticheat::now_unix() + 86_400);
+    std::fs::write(p("server.cert"), cert.to_text()).unwrap();
+    let official = ServerConfig { official_cert: p("server.cert"), official_key: p("server.key"), name: "whatever".into(), demos: p("demos"), ..Default::default() };
+
+    let (mut server, addr, mut sock) = local_server(official.clone());
+    assert_eq!(server.cfg.name, "STRAFE Official #1", "the certificate names the server");
+    assert!(server.cfg.anticheat && server.cfg.anticheat_kick);
+    sock.send(addr, &ClientMsg::Query { nonce: 31337 }).unwrap();
+    let mut info = None;
+    for _ in 0..20 {
+        for m in pump(&mut server, &mut sock) {
+            if let ServerMsg::Info(i) = m {
+                info = Some(i);
+            }
+        }
+    }
+    let info = info.expect("info");
+    let proof = info.official.expect("official proof");
+    let trusted = [master.verifying_key().to_bytes()];
+    assert!(proof.verify(&trusted, 31337, &info.name, anticheat::now_unix()));
+    assert!(!proof.verify(&trusted, 31338, &info.name, anticheat::now_unix()), "can't be replayed for another nonce");
+
+    // Locked to vanilla.
+    assert!(server.command("set gravity 5").contains("locked"));
+    assert!(server.command("set timelimit 300").contains("300"));
+    assert!(Server::new(ServerConfig { mods: vec!["example".into()], port: 0, ..official.clone() }, false).is_err());
+    // A certificate with someone else's key is refused.
+    let other = generate_key().unwrap();
+    std::fs::write(p("other.key"), format!("{}\n", crate::shared::official::to_hex(&other.to_bytes()))).unwrap();
+    assert!(Server::new(ServerConfig { official_key: p("other.key"), port: 0, ..official }, false).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn master_server_lists_only_real_servers() {
+    use super::master::Master;
+    let mut master = Master::bind(0).unwrap();
+    let maddr = SocketAddr::from(([127, 0, 0, 1], master.local_addr().unwrap().port()));
+    // A real server registers itself.
+    let (mut server, saddr, mut client) = local_server(ServerConfig { masters: vec![maddr.to_string()], ..Default::default() });
+    server.cfg.port = saddr.port();
+    for _ in 0..30 {
+        server.tick(); // heartbeat on the first tick, then answers the master's probe
+        master.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(master.servers(), vec![saddr]);
+    // A fake heartbeat for an address with no server never gets listed.
+    let mut liar = NetSocket::bind("127.0.0.1:0", PROTOCOL_ID).unwrap();
+    liar.send(maddr, &ClientMsg::Heartbeat { port: 1 }).unwrap();
+    for _ in 0..20 {
+        master.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(master.servers().len(), 1);
+    // Clients get the list.
+    client.send(maddr, &ClientMsg::ListServers { nonce: 5 }).unwrap();
+    let mut got = None;
+    for _ in 0..20 {
+        master.poll();
+        std::thread::sleep(Duration::from_millis(2));
+        while let Some((_, m)) = client.recv::<ServerMsg>() {
+            if let ServerMsg::ServerList { nonce: 5, servers, .. } = m {
+                got = Some(servers);
+            }
+        }
+    }
+    assert_eq!(got, Some(vec![saddr]));
+}
+
+#[test]
+fn matches_are_recorded_as_demos() {
+    let dir = std::env::temp_dir().join(format!("strafe-demos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut server = quiet_server(ServerConfig { demos: dir.to_string_lossy().to_string(), bots: 4, ..Default::default() });
+    server.set_bot_count(4);
+    for _ in 0..TICK_RATE * 30 {
+        server.tick();
+    }
+    assert!(server.command("demo").starts_with("recording"));
+    let path = server.demo.as_ref().unwrap().path.clone();
+    drop(server); // flushes
+    let recs = crate::shared::demo::read_demo(&std::fs::read(&path).unwrap()).unwrap();
+    use crate::shared::demo::DemoRecord;
+    assert!(matches!(recs[0], DemoRecord::Header { .. }));
+    let frames = recs.iter().filter(|r| matches!(r, DemoRecord::Frame { .. })).count();
+    assert!((620..=650).contains(&frames), "{frames} frames for 30 s");
+    assert!(recs.iter().any(|r| matches!(r, DemoRecord::Names(n) if n.len() == 4)));
+    assert!(recs.iter().any(|r| matches!(r, DemoRecord::Event { event: GameEvent::Shot { .. } | GameEvent::Launch { .. }, .. })), "shots recorded");
+    let _ = std::fs::remove_dir_all(&dir);
 }

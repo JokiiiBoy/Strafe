@@ -3,8 +3,10 @@
 //! lag-compensated hit detection with wall penetration, scoring and
 //! trickshot detection, and broadcasts snapshots.
 
+pub mod anticheat;
 pub mod bots;
 pub mod config;
+pub mod master;
 pub mod mods;
 pub mod plugins;
 
@@ -18,6 +20,8 @@ use crate::shared::protocol::{
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::projectile::{advance, translocate_destination, Detonation, ProjState};
 use crate::shared::protocol::{Announcement, NetProjectile};
+use crate::shared::official::{Certificate, OfficialProof};
+use crate::shared::demo::{DemoPlayer, DemoRecord, DemoWriter, DEMO_VERSION};
 use mods::ModSet;
 use crate::shared::weapons::{
     spread_dirs, AltMode, Explosion, FireMode, ProjectileKind, Shot, WeaponKind, WeaponState, HAMMER_DAMAGE, HAMMER_PUSH, SHOCK_COMBO,
@@ -83,6 +87,11 @@ struct Player {
     spree: u16,
     /// Mod content chunks this player may still request this tick.
     download_budget: u16,
+    /// Commands this player may still run (one per tick: no speedhacks).
+    cmd_credit: f32,
+    aim: anticheat::AimStats,
+    /// Last tick each enemy was visible to this player (wallhack culling).
+    seen: Vec<(u8, u32)>,
 }
 
 /// A rocket, grenade, shock ball or translocator disc in flight.
@@ -123,6 +132,11 @@ pub struct Server {
     plugins: Option<Plugins>,
     /// Enabled mods (maps, scripts, weapons, client content).
     pub mods: ModSet,
+    bans: anticheat::BanList,
+    /// Demo of the current match being recorded.
+    demo: Option<DemoWriter>,
+    /// Certificate and server key when this is an official server.
+    official: Option<(Certificate, ed25519_dalek::SigningKey)>,
     /// Movement settings clients were last told about.
     sent_cfg: crate::shared::movement::MoveConfig,
     clock: f64,
@@ -158,6 +172,7 @@ fn wrap_angle(a: f32) -> f32 {
 impl Server {
     /// Create a server. With `bind = false` no socket is opened (for tests).
     pub fn new(mut cfg: ServerConfig, bind: bool) -> anyhow::Result<Self> {
+        let official = load_official(&mut cfg)?;
         let mods = ModSet::load(&cfg.mods_dir, &cfg.mods)?;
         if !mods.is_empty() {
             log::info!("mods: {}", mods.loaded.join(", "));
@@ -197,8 +212,13 @@ impl Server {
             sent_cfg: crate::shared::movement::MoveConfig::default(),
             clock: 0.0,
             second: 0.0,
+            bans: anticheat::BanList::default(),
             mods,
+            official,
+            demo: None,
         };
+        server.start_demo();
+        server.bans = anticheat::BanList::load(&server.cfg.bans);
         server.items = vec![0.0; server.map.items.len()];
         server.sent_cfg = server.cfg.move_cfg;
         server.load_plugins();
@@ -240,8 +260,52 @@ impl Server {
     }
 
     fn push_event(&mut self, e: GameEvent) {
+        if let Some(d) = &mut self.demo {
+            d.write(&DemoRecord::Event { tick: self.tick, event: e.clone() });
+        }
         self.events.push_back((self.next_event, self.tick, e));
         self.next_event += 1;
+    }
+
+    /// Start recording a new demo (one per match) if demos are on.
+    fn start_demo(&mut self) {
+        self.demo = None;
+        if self.cfg.demos.is_empty() {
+            return;
+        }
+        let started = anticheat::now_unix();
+        let map: String = self.map.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+        let path = format!("{}/{started}_{map}.dem", self.cfg.demos);
+        match DemoWriter::create(&path) {
+            Ok(mut w) => {
+                w.write(&DemoRecord::Header { version: DEMO_VERSION, server: self.cfg.name.clone(), map: self.cfg.map_source.clone(), mode: self.cfg.mode, started });
+                log::info!("recording demo {path}");
+                self.demo = Some(w);
+            }
+            Err(e) => log::warn!("can't record demo {path}: {e}"),
+        }
+    }
+
+    fn record_demo_frame(&mut self) {
+        let Some(d) = &mut self.demo else { return };
+        d.names(self.players.iter().map(|p| (p.id, p.name.clone(), p.team, p.bot.is_some())).collect());
+        let players = self
+            .players
+            .iter()
+            .map(|p| DemoPlayer {
+                id: p.id,
+                pos: p.state.mv.pos,
+                vel: p.state.mv.vel,
+                yaw: p.state.yaw,
+                pitch: p.state.pitch,
+                ducked: p.state.mv.ducked,
+                on_ground: p.state.mv.on_ground,
+                alive: p.state.alive,
+                weapon: p.state.weapon.current,
+                health: p.state.health.clamp(-999, 999) as i16,
+            })
+            .collect();
+        d.write(&DemoRecord::Frame { tick: self.tick, players });
     }
 
     fn info(&mut self, text: String) {
@@ -566,6 +630,9 @@ impl Server {
             last_kill: 0,
             spree: 0,
             download_budget: 0,
+            cmd_credit: anticheat::MAX_CREDIT,
+            aim: anticheat::AimStats::default(),
+            seen: Vec::new(),
         });
         let i = self.players.len() - 1;
         if self.cfg.mode == GameMode::Rounds && matches!(self.round.phase, RoundPhase::Live | RoundPhase::Ended) {
@@ -681,10 +748,27 @@ impl Server {
             if self.players[i].pending.len() > 32 {
                 let excess = self.players[i].pending.len() - 32;
                 self.players[i].pending.drain(..excess);
+                self.players[i].aim.overflow += excess as u32;
             }
-            while let Some(cmd) = self.players[i].pending.pop_front() {
+            // One command per tick (plus a little banked for jitter): sending
+            // commands faster than real time doesn't make you faster.
+            let p = &mut self.players[i];
+            p.cmd_credit = (p.cmd_credit + 1.0).min(anticheat::MAX_CREDIT);
+            while self.players[i].cmd_credit >= 1.0 {
+                let Some(cmd) = self.players[i].pending.pop_front() else { break };
+                self.players[i].cmd_credit -= 1.0;
                 self.process_cmd(i, cmd);
             }
+        }
+        if self.cfg.anticheat {
+            self.check_cheaters();
+        }
+        if self.tick.is_multiple_of(crate::shared::demo::FRAME_TICKS) {
+            self.record_demo_frame();
+        }
+        // Tell master servers we're here, once a minute.
+        if self.tick % (TICK_RATE * 60) == 1 {
+            self.heartbeat();
         }
 
         let seen: Vec<bots::Seen> = self
@@ -935,6 +1019,7 @@ impl Server {
         for i in 0..self.players.len() {
             self.respawn(i);
         }
+        self.start_demo();
     }
 
     /// Switch game mode and restart (teams are reassigned).
@@ -1063,6 +1148,54 @@ impl Server {
                     None => format!("no player `{arg}`"),
                 }
             }
+            "ban" => {
+                // ban <name|#id> [minutes] [reason]
+                let mut parts = arg.splitn(3, ' ');
+                let who = parts.next().unwrap_or("").trim_start_matches('#');
+                let minutes: u64 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+                let reason = parts.next().unwrap_or("banned by admin").to_string();
+                match self.players.iter().position(|p| p.name.eq_ignore_ascii_case(who) || p.id.to_string() == who) {
+                    Some(i) => match self.players[i].addr {
+                        Some(addr) => {
+                            let name = self.players[i].name.clone();
+                            self.bans.add(addr.ip(), minutes, &name, &reason);
+                            if let Some(sock) = self.socket.as_mut() {
+                                let _ = sock.send(addr, &ServerMsg::Reject { reason: format!("banned: {reason}") });
+                            }
+                            self.remove_player(i, "was banned");
+                            format!("banned {name} ({}) {}", addr.ip(), if minutes == 0 { "permanently".into() } else { format!("for {minutes} minutes") })
+                        }
+                        None => "can't ban a bot".into(),
+                    },
+                    None => match who.parse::<std::net::IpAddr>() {
+                        Ok(ip) => {
+                            self.bans.add(ip, minutes, "", &reason);
+                            format!("banned {ip}")
+                        }
+                        Err(_) => "usage: ban <name | #id | ip> [minutes, 0 = forever] [reason]".into(),
+                    },
+                }
+            }
+            "unban" => match arg.parse::<std::net::IpAddr>() {
+                Ok(ip) if self.bans.remove(ip) => format!("unbanned {ip}"),
+                Ok(ip) => format!("{ip} isn't banned"),
+                Err(_) => "usage: unban <ip>".into(),
+            },
+            "bans" => {
+                if self.bans.bans.is_empty() {
+                    "no bans".into()
+                } else {
+                    self.bans.bans.iter().map(|b| format!("{} {} ({}) until {}", b.ip, b.name, b.reason, if b.until == 0 { "forever".into() } else { b.until.to_string() })).collect::<Vec<_>>().join("\n")
+                }
+            }
+            "demo" => match &self.demo {
+                Some(d) => format!("recording {} ({:.1} MB)", d.path, d.bytes as f64 / 1e6),
+                None => "not recording (set `demos <folder>` to record every match)".into(),
+            },
+            "flags" => {
+                let lines: Vec<String> = self.players.iter().filter_map(|p| p.aim.flagged.as_ref().map(|f| format!("{}: {f}", p.name))).collect();
+                if lines.is_empty() { "nobody flagged".into() } else { lines.join("\n") }
+            }
             "bots" => match arg.parse() {
                 Ok(n) => {
                     self.set_bot_count(n);
@@ -1093,6 +1226,11 @@ impl Server {
             }
             "set" | "timelimit" | "hostname" => {
                 let (key, value) = if cmd == "set" { arg.split_once(char::is_whitespace).unwrap_or((arg, "")) } else { (cmd, arg) };
+                // Official servers keep vanilla rules: only match settings may change.
+                const OFFICIAL_OK: &[&str] = &["timelimit", "password", "bots", "bot_skill", "botskill", "maxplayers", "fraglimit", "rounds", "roundtime", "freezetime", "maps", "rotation"];
+                if self.official.is_some() && !OFFICIAL_OK.contains(&key.to_ascii_lowercase().as_str()) {
+                    return format!("`{key}` is locked on official servers");
+                }
                 match self.cfg.set(key, value.trim()) {
                     Ok(()) => format!("{key} = {}", value.trim()),
                     Err(e) => e,
@@ -1135,6 +1273,7 @@ impl Server {
             max_players: self.cfg.max_players as u8,
             password: !self.cfg.password.is_empty(),
             mods: self.mods.loaded.clone(),
+            official: self.official.as_ref().map(|(cert, key)| OfficialProof::new(cert, key, nonce)),
         }
     }
 
@@ -1154,12 +1293,17 @@ impl Server {
                 ClientMsg::Query { nonce } => {
                     let _ = socket.send(addr, &ServerMsg::Info(self.server_info(nonce)));
                 }
-                ClientMsg::Connect { version, name, password } => {
+                ClientMsg::Connect { version, name, password, nonce } => {
                     let reject = |socket: &mut NetSocket, reason: &str| {
                         let _ = socket.send(addr, &ServerMsg::Reject { reason: reason.into() });
                     };
                     if version != PROTOCOL_VERSION {
                         reject(&mut socket, &format!("version mismatch (server {PROTOCOL_VERSION}, you {version})"));
+                        continue;
+                    }
+                    if let Some(ban) = self.bans.check(addr.ip()) {
+                        let until = if ban.until == 0 { "permanently".to_string() } else { format!("for {} more minutes", ban.until.saturating_sub(anticheat::now_unix()) / 60 + 1) };
+                        reject(&mut socket, &format!("banned {until}: {}", ban.reason));
                         continue;
                     }
                     let id = match idx {
@@ -1200,6 +1344,7 @@ impl Server {
                         mode: self.cfg.mode,
                         weapons: self.mods.weapons.clone(),
                         content: self.mods.manifest(),
+                        official: self.official.as_ref().map(|(cert, key)| OfficialProof::new(cert, key, nonce)),
                     };
                     let _ = socket.send(addr, &welcome);
                 }
@@ -1252,6 +1397,7 @@ impl Server {
                         self.change_team(i, team);
                     }
                 }
+                ClientMsg::Heartbeat { .. } | ClientMsg::ListServers { .. } => {}
                 ClientMsg::Download { index, chunk } => {
                     // Only players who joined, and only so fast (2 MB/s each).
                     let Some(i) = idx else { continue };
@@ -1279,8 +1425,17 @@ impl Server {
     }
 
     fn process_cmd(&mut self, i: usize, mut cmd: UserCmd) {
+        if !anticheat::sanitize(&mut cmd) {
+            self.players[i].aim.invalid += 1;
+            self.players[i].last_cmd = self.players[i].last_cmd.max(cmd.seq);
+            return;
+        }
         if self.frozen() {
             freeze_cmd(&mut cmd);
+        }
+        if self.players[i].bot.is_none() {
+            let dir = crate::shared::weapons::view_dir(cmd.yaw, cmd.pitch);
+            self.players[i].aim.record_view(dir);
         }
         let p = &mut self.players[i];
         p.last_cmd = cmd.seq;
@@ -1748,8 +1903,38 @@ impl Server {
         }
     }
 
+    /// Kick (and ban) or just log players the anticheat flags.
+    fn check_cheaters(&mut self) {
+        let flagged: Vec<(usize, String)> = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.bot.is_none() && p.aim.flagged.is_none())
+            .filter_map(|(i, p)| p.aim.verdict().map(|v| (i, v)))
+            .collect();
+        for (i, reason) in flagged.into_iter().rev() {
+            let p = &mut self.players[i];
+            p.aim.flagged = Some(reason.clone());
+            let ip = p.addr.map(|a| a.ip());
+            let name = p.name.clone();
+            anticheat::log_flag(&self.cfg.anticheat_log, &format!("{name} ({}) flagged: {reason}", ip.map_or("bot".into(), |i| i.to_string())));
+            if self.cfg.anticheat_kick {
+                if let Some(ip) = ip {
+                    self.bans.add(ip, 60, &name, &format!("anticheat: {reason}"));
+                }
+                if let (Some(addr), Some(sock)) = (self.players[i].addr, self.socket.as_mut()) {
+                    let _ = sock.send(addr, &ServerMsg::Reject { reason: format!("removed by anticheat ({reason})") });
+                }
+                self.remove_player(i, "was removed by the anticheat");
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn kill(&mut self, k: usize, v: usize, weapon: WeaponKind, scoped: bool, headshot: bool, dist: f32, extra: u16) {
+        if self.players[k].bot.is_none() && matches!(weapon.def().fire, FireMode::Hitscan | FireMode::Pellets { .. }) {
+            self.players[k].aim.record_kill(headshot);
+        }
         let cfg = self.cfg.move_cfg;
         let mut flags = extra;
         {
@@ -1820,6 +2005,61 @@ impl Server {
         });
     }
 
+    fn heartbeat(&mut self) {
+        let Some(socket) = self.socket.as_mut() else { return };
+        for m in &self.cfg.masters {
+            match m.to_socket_addrs_v4() {
+                Some(addr) => {
+                    let _ = socket.send(addr, &ClientMsg::Heartbeat { port: self.cfg.port });
+                }
+                None => log::warn!("can't resolve master server {m}"),
+            }
+        }
+    }
+
+    /// For each player, which other players to hide from them (anticheat):
+    /// alive enemies they can't see and are too far away to hear.
+    fn visibility(&mut self) -> Vec<Vec<bool>> {
+        let n = self.players.len();
+        if !self.cfg.anticheat {
+            return Vec::new();
+        }
+        let tick = self.tick;
+        let mut hidden = vec![vec![false; n]; n];
+        let mut seen_now: Vec<(usize, u8)> = Vec::new();
+        for (r, viewer) in self.players.iter().enumerate() {
+            if viewer.addr.is_none() {
+                continue;
+            }
+            // Dead in a team mode: you watch your teammates, so you see what they see.
+            let eyes: Vec<(Vec3, Vec3)> = if viewer.state.alive || viewer.team == Team::None {
+                vec![(viewer.state.mv.eye(), viewer.state.mv.vel)]
+            } else {
+                self.players.iter().filter(|q| q.team == viewer.team && q.state.alive).map(|q| (q.state.mv.eye(), q.state.mv.vel)).collect()
+            };
+            for (t, target) in self.players.iter().enumerate() {
+                if t == r || !target.state.alive || (viewer.team != Team::None && target.team == viewer.team) {
+                    continue;
+                }
+                let near = eyes.iter().any(|(e, _)| e.distance(target.state.mv.pos) < anticheat::HEAR_RADIUS);
+                let visible = near || eyes.iter().any(|(e, v)| anticheat::can_see(&self.map.world, *e, *v, &target.state.mv));
+                let recently = viewer.seen.iter().any(|(id, at)| *id == target.id && tick.saturating_sub(*at) <= anticheat::VISIBLE_HOLD_TICKS);
+                hidden[r][t] = !visible && !recently;
+                if visible {
+                    seen_now.push((r, target.id));
+                }
+            }
+        }
+        for (r, id) in seen_now {
+            let seen = &mut self.players[r].seen;
+            match seen.iter_mut().find(|(i, _)| *i == id) {
+                Some(e) => e.1 = tick,
+                None => seen.push((id, tick)),
+            }
+        }
+        hidden
+    }
+
     fn send_snapshots(&mut self) {
         let Some(mut socket) = self.socket.take() else { return };
         let players: Vec<NetPlayer> = self
@@ -1845,8 +2085,10 @@ impl Server {
                 bot: p.bot.is_some(),
                 team: p.team,
                 reloading: p.state.weapon.reload > 0.0,
+                hidden: false,
             })
             .collect();
+        let hidden_for = self.visibility();
         let round = RoundInfo {
             phase: self.round.phase,
             round: self.round.number,
@@ -1861,15 +2103,24 @@ impl Server {
             .iter()
             .map(|p| NetProjectile { id: p.id, kind: p.s.kind, owner: p.owner, pos: p.s.pos, vel: if p.s.resting { Vec3::ZERO } else { p.s.vel } })
             .collect();
-        for p in &self.players {
+        for (r, p) in self.players.iter().enumerate() {
             let Some(addr) = p.addr else { continue };
+            // Enemies this player can't see go out without a position.
+            let mut players = players.clone();
+            if let Some(hidden) = hidden_for.get(r) {
+                for (np, &h) in players.iter_mut().zip(hidden) {
+                    if h {
+                        *np = NetPlayer { pos: Vec3::ZERO, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0, health: 0, scoped: false, reloading: false, hidden: true, ..np.clone() };
+                    }
+                }
+            }
             let events: Vec<(u32, GameEvent)> =
                 self.events.iter().filter(|(id, _, _)| *id > p.ack_event).take(16).map(|(id, _, e)| (*id, e.clone())).collect();
             let respawn_in = if p.respawn.is_finite() { p.respawn.max(0.0) } else { -1.0 };
             let snap = Snapshot {
                 tick: self.tick,
                 you: Some(OwnState { last_cmd: p.last_cmd, state: p.state, respawn_in }),
-                players: players.clone(),
+                players,
                 events,
                 echo_time: p.client_time,
                 time_left,
@@ -1886,5 +2137,50 @@ impl Server {
     }
 }
 
+/// Official servers: load and check the certificate and server key, and
+/// lock the configuration to vanilla rules (no mods or plugins, default
+/// movement, anticheat on and kicking).
+fn load_official(cfg: &mut ServerConfig) -> anyhow::Result<Option<(Certificate, ed25519_dalek::SigningKey)>> {
+    if cfg.official_cert.is_empty() && cfg.official_key.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(!cfg.official_cert.is_empty() && !cfg.official_key.is_empty(), "official servers need both official_cert and official_key");
+    let text = std::fs::read_to_string(&cfg.official_cert).map_err(|e| anyhow::anyhow!("can't read {}: {e}", cfg.official_cert))?;
+    let cert = Certificate::from_text(&text)?;
+    let key = crate::shared::official::load_key(&cfg.official_key)?;
+    anyhow::ensure!(cert.server_key == key.verifying_key().to_bytes(), "official_key doesn't match the certificate");
+    cert.check_signature()?;
+    anyhow::ensure!(cert.expires > anticheat::now_unix(), "the official certificate has expired; issue a new one");
+    anyhow::ensure!(cfg.mods.is_empty(), "official servers run without mods");
+    anyhow::ensure!(cfg.move_cfg == crate::shared::movement::MoveConfig::default(), "official servers use the default movement settings");
+    if !cfg.plugins.is_empty() {
+        log::info!("official server: plugins are off");
+        cfg.plugins.clear();
+    }
+    cfg.name = cert.name.clone();
+    cfg.anticheat = true;
+    cfg.anticheat_kick = true;
+    if cfg.demos.is_empty() {
+        cfg.demos = "demos".into();
+    }
+    cfg.loadout = config::Loadout::Arena;
+    let days = (cert.expires - anticheat::now_unix()) / 86_400;
+    log::info!("official server \"{}\" (certificate valid for {days} more days)", cert.name);
+    Ok(Some((cert, key)))
+}
+
 #[cfg(test)]
 mod tests;
+
+/// Resolve "host:port" (port defaults to the master port) to an IPv4 address.
+trait ResolveV4 {
+    fn to_socket_addrs_v4(&self) -> Option<SocketAddr>;
+}
+
+impl ResolveV4 for String {
+    fn to_socket_addrs_v4(&self) -> Option<SocketAddr> {
+        use std::net::ToSocketAddrs;
+        let with_port = if self.contains(':') { self.clone() } else { format!("{self}:{}", master::DEFAULT_MASTER_PORT) };
+        with_port.to_socket_addrs().ok()?.find(|a| a.is_ipv4())
+    }
+}

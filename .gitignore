@@ -1,2 +1,6 @@
 /target
 *.xwd
+demos/
+bans.txt
+anticheat.log
+*.key

@@ -20,6 +20,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadOnlyPaths=/opt/strafe
+# Demos, bans and the anticheat log go here.
+ReadWritePaths=/opt/strafe/data
 
 [Install]
 WantedBy=multi-user.target

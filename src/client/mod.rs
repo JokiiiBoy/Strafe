@@ -1,6 +1,7 @@
 //! The game client: main menu, input, prediction, interpolation, rendering and HUD.
 
 mod content;
+mod demo_view;
 mod hud;
 mod hudmods;
 mod menu;
@@ -19,6 +20,7 @@ use crate::shared::movement::{MoveConfig, CROUCH_EYE, STAND_EYE};
 use crate::shared::player::{buttons, freeze_cmd, hitboxes, ray_player, simulate, PlayerState, SimEvents, UserCmd};
 use crate::shared::protocol::{tricks, Announcement, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
 use content::{Downloader, ModContent};
+use demo_view::DemoView;
 use hudmods::{HudInfo, HudMods};
 use rust_engine::audio::Loop;
 use crate::shared::rules::{GameMode, RoundPhase, Team};
@@ -52,6 +54,8 @@ pub enum Startup {
     Showcase,
     Host(Box<ServerConfig>),
     Connect { addr: SocketAddr, password: String },
+    /// Watch a recorded demo.
+    Demo(String),
 }
 
 enum Phase {
@@ -59,6 +63,7 @@ enum Phase {
     Showcase { t: f32, orbit: f32, dist: f32, focus: Option<usize> },
     Connecting { addr: SocketAddr, password: String, elapsed: f32, resend: f32 },
     Playing,
+    Demo(Box<DemoView>),
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +111,10 @@ pub struct ClientGame {
     move_cfg: MoveConfig,
     map: Option<Map>,
     server_name: String,
+    /// Nonce sent with Connect; an official server signs it.
+    connect_nonce: u32,
+    /// The server proved it's official.
+    official: bool,
     /// Client-side HUD mods (~/.config/strafe/hud) and the parts they hide.
     hud_mods: Option<HudMods>,
     hud_hidden: Vec<String>,
@@ -223,6 +232,8 @@ impl ClientGame {
             content: None,
             hud_mods,
             hud_hidden,
+            connect_nonce: 0,
+            official: false,
             music: None,
             ambience: [None, None, None, None],
             hud: HudState::default(),
@@ -407,6 +418,8 @@ impl ClientGame {
 
     fn connect(&mut self, ctx: &mut Context, addr: SocketAddr, password: String) {
         self.reset_session(ctx);
+        self.connect_nonce = menu::random_u32();
+        self.official = false;
         self.server = Some(addr);
         self.phase = Phase::Connecting { addr, password, elapsed: 0.0, resend: 0.0 };
     }
@@ -487,11 +500,18 @@ impl ClientGame {
                 self.menu.on_info(from, info, &self.settings);
                 continue;
             }
+            if let ServerMsg::ServerList { nonce, servers, .. } = msg {
+                self.menu.on_server_list(nonce, &servers, &mut self.socket);
+                continue;
+            }
             if Some(from) != self.server {
                 continue;
             }
             match msg {
-                ServerMsg::Welcome { id, map, cfg, server_name, mode, weapons, content, .. } => {
+                ServerMsg::Welcome { id, map, cfg, server_name, mode, weapons, content, official, .. } => {
+                    self.official = official.as_ref().is_some_and(|p| {
+                        p.verify(&crate::shared::official::trusted_keys(), self.connect_nonce, &server_name, crate::server::anticheat::now_unix())
+                    });
                     let Phase::Connecting { addr, .. } = &self.phase else { continue };
                     let addr = *addr;
                     // The server's (possibly modded) weapons, for prediction and visuals.
@@ -514,7 +534,8 @@ impl ClientGame {
                                 self.settings.add_recent(&addr.to_string());
                                 self.settings.save();
                             }
-                            self.hud.banner = Some((format!("{server_name}  -  {}   (ESC for menu)", mode.title()), 5.0));
+                            let badge = if self.official { "OFFICIAL  -  " } else { "" };
+                            self.hud.banner = Some((format!("{badge}{server_name}  -  {}   (ESC for menu)", mode.title()), 5.0));
                         }
                         Err(e) => self.disconnect(ctx, Some(format!("Bad map from server: {e}"))),
                     }
@@ -531,7 +552,7 @@ impl ClientGame {
                         self.on_snapshot(ctx, *s);
                     }
                 }
-                ServerMsg::Info(_) => {}
+                ServerMsg::Info(_) | ServerMsg::ServerList { .. } => {}
                 ServerMsg::MoveConfig(cfg) => self.move_cfg = cfg,
                 ServerMsg::Chunk { index, chunk, data } => {
                     if let Some(d) = &mut self.download {
@@ -965,6 +986,9 @@ impl ClientGame {
             let fs = ctx.is_fullscreen();
             ctx.set_fullscreen(!fs);
         }
+        if matches!(self.phase, Phase::Demo(_)) {
+            return; // the demo viewer handles its own input
+        }
         if !matches!(self.phase, Phase::Playing) {
             ctx.set_cursor_grabbed(false);
             return;
@@ -1352,11 +1376,12 @@ impl ClientGame {
         }
         let (s0, s1, a) = pair;
         for p1 in &s1.1 {
-            if p1.id == self.my_id {
+            // Hidden: out of our sight, the server didn't say where they are.
+            if p1.id == self.my_id || p1.hidden {
                 continue;
             }
             let p0 = s0.1.iter().find(|p| p.id == p1.id).unwrap_or(p1);
-            let teleport = p0.pos.distance(p1.pos) > 5.0 || p0.alive != p1.alive;
+            let teleport = p0.pos.distance(p1.pos) > 5.0 || p0.alive != p1.alive || p0.hidden;
             let (pos, yaw, pitch) = if teleport {
                 (p1.pos, p1.yaw, p1.pitch)
             } else {
@@ -1570,6 +1595,164 @@ impl ClientGame {
             let c = team.color();
             ctx.ui.text_centered(x, y, 10.0 * s, [c[0], c[1], c[2], 0.9], &self.name_of(r.id));
         }
+    }
+
+    /// Demo viewer: play back a recorded match. Events go through the normal
+    /// event handling, so beams, kills and explosions look like they did.
+    fn update_demo(&mut self, ctx: &mut Context, dt: f32) {
+        let Phase::Demo(mut view) = std::mem::replace(&mut self.phase, Phase::Playing) else { return };
+        let input = ctx.input.clone();
+        if input.key_pressed(KeyCode::Escape) {
+            if ctx.is_cursor_grabbed() {
+                ctx.set_cursor_grabbed(false);
+            } else {
+                ctx.exit();
+            }
+        }
+        if input.key_pressed(KeyCode::Space) {
+            view.paused = !view.paused;
+        }
+        if input.key_pressed(KeyCode::ArrowUp) {
+            view.speed = (view.speed * 2.0).min(8.0);
+        }
+        if input.key_pressed(KeyCode::ArrowDown) {
+            view.speed = (view.speed * 0.5).max(0.125);
+        }
+        let seek = 5.0 * crate::shared::TICK_RATE as f64;
+        if input.key_pressed(KeyCode::ArrowLeft) {
+            view.seek(view.t - seek);
+        }
+        if input.key_pressed(KeyCode::ArrowRight) {
+            view.seek(view.t + seek);
+        }
+        if input.key_pressed(KeyCode::Tab) || input.mouse_pressed(MouseButton::Left) && view.follow.is_some() {
+            view.cycle_follow(1);
+        }
+        if input.key_pressed(KeyCode::KeyQ) {
+            view.cycle_follow(-1);
+        }
+        if input.key_pressed(KeyCode::KeyF) {
+            view.follow = None;
+        }
+        // Play, and replay the events we pass.
+        let events = if view.paused { Vec::new() } else { view.advance(dt as f64 * crate::shared::TICK_RATE as f64 * view.speed as f64) };
+        let players = view.sample();
+        self.roster = view
+            .roster()
+            .iter()
+            .map(|(id, name, team, bot)| NetPlayer {
+                id: *id,
+                name: name.clone(),
+                pos: Vec3::ZERO,
+                vel: Vec3::ZERO,
+                yaw: 0.0,
+                pitch: 0.0,
+                ducked: false,
+                on_ground: true,
+                alive: true,
+                health: 100,
+                weapon: WeaponKind::Machinegun,
+                scoped: false,
+                kills: 0,
+                deaths: 0,
+                score: 0,
+                ping: 0,
+                bot: *bot,
+                team: *team,
+                reloading: false,
+                hidden: false,
+            })
+            .collect();
+        self.remotes = players
+            .iter()
+            .map(|p| Remote {
+                id: p.id,
+                pos: p.pos,
+                vel: p.vel,
+                yaw: p.yaw,
+                pitch: p.pitch,
+                ducked: p.ducked,
+                alive: p.alive,
+                on_ground: p.on_ground,
+                weapon: p.weapon,
+                team: self.roster.iter().find(|r| r.id == p.id).map_or(Team::None, |r| r.team),
+                reloading: false,
+            })
+            .collect();
+        for e in events {
+            self.on_event(ctx, e);
+        }
+        // Camera: through the followed player's eyes, or flying free.
+        let followed = view.follow.and_then(|id| players.iter().find(|p| p.id == id && p.alive));
+        if let Some(p) = followed {
+            ctx.camera.position = p.pos + Vec3::Y * if p.ducked { CROUCH_EYE } else { STAND_EYE };
+            ctx.camera.yaw = p.yaw;
+            ctx.camera.pitch = p.pitch;
+            view.cam_pos = ctx.camera.position;
+            view.cam_yaw = p.yaw;
+            view.cam_pitch = p.pitch;
+        } else {
+            if !ctx.is_cursor_grabbed() && input.mouse_pressed(MouseButton::Right) {
+                ctx.set_cursor_grabbed(true);
+            }
+            if ctx.is_cursor_grabbed() {
+                let m = input.mouse_delta() * 0.0022 * self.settings.sensitivity;
+                view.cam_yaw += m.x;
+                view.cam_pitch = (view.cam_pitch - m.y).clamp(-1.5, 1.5);
+            }
+            let fwd = crate::shared::weapons::view_dir(view.cam_yaw, view.cam_pitch);
+            let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+            let fast = if input.key_down(KeyCode::ShiftLeft) { 3.0 } else { 1.0 };
+            let mv = fwd * input.axis(KeyCode::KeyS, KeyCode::KeyW) + right * input.axis(KeyCode::KeyA, KeyCode::KeyD) + Vec3::Y * input.axis(KeyCode::KeyC, KeyCode::KeyE);
+            view.cam_pos += mv * 12.0 * fast * dt;
+            ctx.camera.position = view.cam_pos;
+            ctx.camera.yaw = view.cam_yaw;
+            ctx.camera.pitch = view.cam_pitch;
+        }
+        ctx.camera.fov_y = self.settings.fov.to_radians();
+        ctx.camera.near = 0.03;
+        ctx.audio.set_listener(ctx.camera.position, ctx.camera.right());
+        ctx.audio.master_volume = self.settings.volume;
+        // Players (the one we're watching through is hidden).
+        let outfits: Vec<Outfit> = self.remotes.iter().map(|r| self.outfit_of(r.id)).collect();
+        let present: Vec<u8> = self.remotes.iter().map(|r| r.id).collect();
+        let world = self.map.as_ref().map(|m| m.world.clone());
+        if let Some(v) = self.visuals.as_mut() {
+            for (r, o) in self.remotes.iter().zip(outfits) {
+                v.update_player(ctx, r.id, o, r.pose(Some(r.id) != followed.map(|p| p.id)), dt);
+            }
+            v.remove_missing_players(ctx, &present);
+            v.update_effects(ctx, world.as_ref(), dt);
+        }
+        // Overlay: time, speed, who we're watching, controls, recent kills.
+        let size = ctx.ui.size();
+        let s = (size.y / 720.0).max(0.6);
+        let secs = |t: f64| ((t - view.start() as f64) / crate::shared::TICK_RATE as f64).max(0.0) as u32;
+        let (now, total) = (secs(view.t), secs(view.end() as f64));
+        let state = if view.paused { "PAUSED".to_string() } else { format!("x{}", view.speed) };
+        let title = format!("DEMO  {}:{:02} / {}:{:02}   {state}", now / 60, now % 60, total / 60, total % 60);
+        ctx.ui.text_centered(size.x * 0.5, 12.0 * s, 16.0 * s, [1.0, 0.75, 0.3, 1.0], &title);
+        let frac = (view.t - view.start() as f64) / (view.end() - view.start()).max(1) as f64;
+        ctx.ui.rect(size.x * 0.2, 36.0 * s, size.x * 0.6, 4.0 * s, [0.0, 0.0, 0.0, 0.6]);
+        ctx.ui.rect(size.x * 0.2, 36.0 * s, size.x * 0.6 * frac as f32, 4.0 * s, [1.0, 0.75, 0.3, 0.9]);
+        let watching = match followed {
+            Some(p) => format!("WATCHING {}  (Tab / Q: next, F: free camera)", self.name_of(p.id)),
+            None => "FREE CAMERA  (right-click to look, WASD + E/C to fly, Shift fast, Tab: follow a player)".into(),
+        };
+        ctx.ui.text_centered(size.x * 0.5, 48.0 * s, 11.0 * s, [0.9, 0.9, 0.9, 0.9], &watching);
+        ctx.ui.text_centered(size.x * 0.5, size.y - 22.0 * s, 10.0 * s, [0.8, 0.8, 0.8, 0.8], "Space pause   Left/Right seek 5 s   Up/Down speed   Esc quit");
+        self.hud.update(dt);
+        for (k, e) in self.hud.feed.iter().rev().take(6).enumerate() {
+            let line = match &e.info {
+                Some(text) => text.clone(),
+                None => format!("{} [{}] {}", e.killer, e.weapon.def().short, e.victim),
+            };
+            ctx.ui.text_shadow(10.0 * s, 70.0 * s + k as f32 * 16.0 * s, 11.0 * s, [0.95, 0.85, 0.6, 1.0], &line);
+        }
+        if let Some((text, _)) = &self.hud.banner {
+            ctx.ui.text_centered(size.x * 0.5, size.y * 0.3, 18.0 * s, [1.0, 0.8, 0.3, 1.0], text);
+        }
+        self.phase = Phase::Demo(view);
     }
 
     fn draw_hud(&mut self, ctx: &mut Context) {
@@ -1803,6 +1986,20 @@ impl Game for ClientGame {
         match self.startup.take() {
             Some(Startup::Host(cfg)) => self.host(ctx, *cfg),
             Some(Startup::Connect { addr, password }) => self.connect(ctx, addr, password),
+            Some(Startup::Demo(path)) => match DemoView::load(&path) {
+                Ok(view) => {
+                    let _ = self.load_map(ctx, &view.map);
+                    self.mode = view.mode;
+                    self.my_id = 0;
+                    self.server_name = view.server.clone();
+                    self.hud.banner = Some((format!("Demo: {}  -  {}", view.server, self.map.as_ref().map_or("", |m| m.name.as_str())), 4.0));
+                    self.phase = Phase::Demo(Box::new(view));
+                }
+                Err(e) => {
+                    self.menu.message = Some(format!("Can't play demo: {e}"));
+                    self.phase = Phase::Menu;
+                }
+            },
             Some(Startup::Showcase) => {
                 let stage = "name Showcase\nsun -0.5 -1 -0.7\nambient 0.45\nsunlight 2.2\nsky q_sky\nfog 0.06 0.04 0.04 0.01\ntex q_floor 2\ncolor 1 1 1\nbox -30 -1 -30 30 0 30\ntorch -3 1.5 -5 1\ntorch 3 1.5 -5 6\n";
                 let _ = self.load_map(ctx, stage);
@@ -1893,7 +2090,8 @@ impl Game for ClientGame {
                         *resend = 0.5;
                     }
                     let name = self.settings.name.clone();
-                    self.send(&ClientMsg::Connect { version: PROTOCOL_VERSION, name, password });
+                    let nonce = self.connect_nonce;
+                    self.send(&ClientMsg::Connect { version: PROTOCOL_VERSION, name, password, nonce });
                 }
                 if ctx.input.key_pressed(KeyCode::Escape) {
                     self.disconnect(ctx, None);
@@ -1904,6 +2102,10 @@ impl Game for ClientGame {
                     return;
                 }
                 self.update_menu_camera(ctx, dt);
+            }
+            Phase::Demo(_) => {
+                self.update_demo(ctx, dt);
+                return;
             }
             Phase::Playing => {
                 self.update_download(ctx);

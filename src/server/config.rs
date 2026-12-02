@@ -60,6 +60,20 @@ pub struct ServerConfig {
     pub mods_dir: String,
     /// Map requested by name (resolved once mods are loaded, for mod maps).
     pub map_name: Option<String>,
+    /// Server-side anticheat (wallhack culling, speedhack and aim checks).
+    pub anticheat: bool,
+    /// Kick (and ban for an hour) players the anticheat flags; otherwise just log.
+    pub anticheat_kick: bool,
+    pub anticheat_log: String,
+    /// Ban list file.
+    pub bans: String,
+    /// Folder to record demos of every match into ("" = off; on for official servers).
+    pub demos: String,
+    /// Master servers to be listed on (host:port).
+    pub masters: Vec<String>,
+    /// Official server certificate and server key files (see OFFICIAL.md).
+    pub official_cert: String,
+    pub official_key: String,
 }
 
 impl Default for ServerConfig {
@@ -85,6 +99,14 @@ impl Default for ServerConfig {
             mods: Vec::new(),
             mods_dir: "mods".into(),
             map_name: None,
+            anticheat: true,
+            anticheat_kick: false,
+            anticheat_log: "anticheat.log".into(),
+            bans: "bans.txt".into(),
+            official_cert: String::new(),
+            official_key: String::new(),
+            demos: String::new(),
+            masters: option_env!("STRAFE_MASTER").map(|m| vec![m.to_string()]).unwrap_or_default(),
         }
     }
 }
@@ -122,6 +144,14 @@ impl ServerConfig {
                 self.rotation = value.split([',', ' ']).filter(|m| !m.is_empty()).map(String::from).collect();
 
             }
+            "anticheat" => self.anticheat = bool_value(value)?,
+            "anticheat_kick" => self.anticheat_kick = bool_value(value)?,
+            "anticheat_log" => self.anticheat_log = value.to_string(),
+            "bans" => self.bans = value.to_string(),
+            "demos" => self.demos = value.to_string(),
+            "master" | "masters" => self.masters = value.split([',', ' ']).filter(|m| !m.is_empty()).map(String::from).collect(),
+            "official_cert" => self.official_cert = value.to_string(),
+            "official_key" => self.official_key = value.to_string(),
             "mods" => self.mods = value.split([',', ' ']).filter(|m| !m.is_empty()).map(String::from).collect(),
             "mods_dir" | "modsdir" => self.mods_dir = value.to_string(),
             "loadout" => {
@@ -148,6 +178,14 @@ impl ServerConfig {
             self.set(key, value.trim()).map_err(|e| anyhow::anyhow!("{path}:{}: {e}", n + 1))?;
         }
         Ok(())
+    }
+}
+
+fn bool_value(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("expected 0 or 1, got `{v}`")),
     }
 }
 

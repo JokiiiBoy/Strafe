@@ -1,6 +1,7 @@
 //! Network messages.
 
 use super::movement::MoveConfig;
+use super::official::OfficialProof;
 use super::player::{PlayerState, UserCmd};
 use super::rules::{GameMode, RoundPhase, Team};
 use super::weapons::{ProjectileKind, WeaponKind};
@@ -9,13 +10,18 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
-    Connect { version: u32, name: String, password: String },
+    /// `nonce`: an official server signs it in its Welcome (proves it's genuine).
+    Connect { version: u32, name: String, password: String, nonce: u32 },
     /// Ask for server info (server browser). Answered even when not connected.
     Query { nonce: u32 },
     ChangeTeam { team: Team },
     Chat { text: String, team: bool },
     /// The most recent commands (redundant copies survive packet loss).
     Input { cmds: Vec<UserCmd>, ack_event: u32, client_time: f64, rtt_ms: u16 },
+    /// Game server -> master server: "list me" (sent from the game port).
+    Heartbeat { port: u16 },
+    /// Client -> master server: send me the server list.
+    ListServers { nonce: u32 },
     /// Ask for one chunk of a mod content file (index into the Welcome's list).
     Download { index: u16, chunk: u32 },
     Disconnect,
@@ -34,7 +40,11 @@ pub enum ServerMsg {
         weapons: String,
         /// Mod content to download (textures, sounds, models).
         content: Vec<ContentInfo>,
+        /// Proof this is an official server (signs the Connect nonce).
+        official: Option<OfficialProof>,
     },
+    /// Master server -> client: some of the listed servers (`more` = another packet follows).
+    ServerList { nonce: u32, servers: Vec<std::net::SocketAddr>, more: bool },
     /// A piece of a mod content file.
     Chunk { index: u16, chunk: u32, data: Vec<u8> },
     Reject { reason: String },
@@ -59,6 +69,8 @@ pub struct ServerInfo {
     pub password: bool,
     /// Mods the server runs (empty = vanilla).
     pub mods: Vec<String>,
+    /// Proof this is an official server (signs the query nonce).
+    pub official: Option<OfficialProof>,
 }
 
 /// A mod content file players download when joining.
@@ -136,6 +148,8 @@ pub struct NetPlayer {
     pub bot: bool,
     pub team: Team,
     pub reloading: bool,
+    /// Out of your sight: the server doesn't send where they are (anti-wallhack).
+    pub hidden: bool,
 }
 
 pub mod tricks {
