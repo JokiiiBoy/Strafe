@@ -34,6 +34,7 @@ SERVER OPTIONS (--host / --server):
     --bot-skill F       0.0 - 1.0 (default 0.4)
     --map NAME|FILE     built-in map (arena, foundry) or a .map file
     --maps LIST         map rotation, e.g. arena,foundry
+    --mods LIST         mods to run from mods/ (comma-separated, or all)
     --airaccel F        air acceleration (default 100; CS:GO is 12)
     --no-autobhop       require timing jumps instead of holding space
     --time SECONDS      match length for ffa/tdm (default 600)
@@ -98,6 +99,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--bot-skill" => a.server_settings.push(("bot_skill".into(), val()?)),
             "--map" => a.server_settings.push(("map".into(), val()?)),
             "--maps" => a.server_settings.push(("maps".into(), val()?)),
+            "--mods" => a.server_settings.push(("mods".into(), val()?)),
             "--airaccel" => a.server_settings.push(("airaccel".into(), val()?)),
             "--no-autobhop" => a.server_settings.push(("autobhop".into(), "0".into())),
             "--time" => a.server_settings.push(("timelimit".into(), val()?)),
@@ -203,7 +205,7 @@ fn main() -> anyhow::Result<()> {
         let cfg = server_config(&args, 5, Some(&settings))?;
         settings.host_password = cfg.password.clone();
         println!("Hosting \"{}\" ({}) on UDP port {}", cfg.name, cfg.mode.title(), cfg.port);
-        Startup::Host(cfg)
+        Startup::Host(Box::new(cfg))
     } else {
         Startup::Menu
     };
@@ -224,7 +226,7 @@ fn main() -> anyhow::Result<()> {
             pixel_art_textures: true,
             shadow_map_size: 1024,
             texture_size: 64,
-            max_textures: 32,
+            max_textures: 64,
         },
     };
     rust_engine::run(config, client)

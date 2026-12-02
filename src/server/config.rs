@@ -55,6 +55,11 @@ pub struct ServerConfig {
     pub loadout: Loadout,
     /// Folder with `*.lua` plugins ("" = no plugins).
     pub plugins: String,
+    /// Mods to run (folder names under `mods_dir`, or "all").
+    pub mods: Vec<String>,
+    pub mods_dir: String,
+    /// Map requested by name (resolved once mods are loaded, for mod maps).
+    pub map_name: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -77,6 +82,9 @@ impl Default for ServerConfig {
             freeze_time: 3.0,
             loadout: Loadout::Arena,
             plugins: "plugins".into(),
+            mods: Vec::new(),
+            mods_dir: "mods".into(),
+            map_name: None,
         }
     }
 }
@@ -92,7 +100,11 @@ impl ServerConfig {
             "password" => self.password = value.to_string(),
             "mode" => self.mode = GameMode::parse(value).ok_or(format!("unknown mode `{value}` (ffa, tdm, rounds)"))?,
             "map" => {
-                self.map_source = crate::shared::map::map_source(value).map_err(|e| e.to_string())?;
+                // Mod maps are only known once mods load: remember the name.
+                if let Ok(src) = crate::shared::map::map_source(value) {
+                    self.map_source = src;
+                }
+                self.map_name = Some(value.to_string());
             }
             "bots" => self.bots = num(value)? as usize,
             "bot_skill" | "botskill" => self.bot_skill = num(value)?.clamp(0.0, 1.0),
@@ -108,10 +120,10 @@ impl ServerConfig {
             "jumpspeed" => self.move_cfg.jump_speed = num(value)?.max(0.0),
             "maps" | "rotation" => {
                 self.rotation = value.split([',', ' ']).filter(|m| !m.is_empty()).map(String::from).collect();
-                for m in &self.rotation {
-                    crate::shared::map::map_source(m).map_err(|e| e.to_string())?;
-                }
+
             }
+            "mods" => self.mods = value.split([',', ' ']).filter(|m| !m.is_empty()).map(String::from).collect(),
+            "mods_dir" | "modsdir" => self.mods_dir = value.to_string(),
             "loadout" => {
                 self.loadout = match value {
                     "arena" | "pickups" => Loadout::Arena,

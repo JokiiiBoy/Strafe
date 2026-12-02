@@ -46,9 +46,62 @@ impl WeaponKind {
     pub fn slot(self) -> u8 {
         self.index() as u8 + 1
     }
+    /// The definition in effect on this thread (vanilla, or a mod's table:
+    /// see [`set_weapon_table`]).
     pub fn def(self) -> &'static WeaponDef {
-        &WEAPONS[self.index()]
+        TABLE.with(|t| &t.get()[self.index()])
     }
+    /// The built-in weapon whose model, sounds and effects this slot uses.
+    pub fn look(self) -> WeaponKind {
+        self.def().look.unwrap_or(self)
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        let n = name.trim().to_ascii_lowercase();
+        if let Ok(slot) = n.parse::<u8>() {
+            return Self::from_slot(slot);
+        }
+        let alias = match n.as_str() {
+            "rail" => "railgun",
+            "mg" => "machinegun",
+            "rocket" | "rockets" | "rocketlauncher" => "rocket",
+            "grenade" | "grenades" => "grenade",
+            "transloc" => "translocator",
+            other => other,
+        };
+        Self::ALL.into_iter().find(|w| format!("{w:?}").to_ascii_lowercase() == alias)
+    }
+}
+
+/// How a hitscan shot is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beam {
+    None,
+    Tracer,
+    Shock,
+    Lightning,
+    Rail,
+}
+
+thread_local! {
+    /// Weapon table for this thread. The server thread and the client thread
+    /// each set the table of the server they run or joined.
+    static TABLE: std::cell::Cell<&'static [WeaponDef; WEAPON_COUNT]> = const { std::cell::Cell::new(&WEAPONS) };
+}
+
+/// Use a modded weapon table on this thread (`None` or empty = vanilla).
+/// The text is a `weapons.cfg` (see [`parse_weapon_table`]).
+pub fn set_weapon_table(cfg: Option<&str>) -> anyhow::Result<()> {
+    let table: &'static [WeaponDef; WEAPON_COUNT] = match cfg.filter(|c| !c.trim().is_empty()) {
+        None => &WEAPONS,
+        Some(text) => Box::leak(Box::new(parse_weapon_table(text)?)),
+    };
+    TABLE.with(|t| t.set(table));
+    Ok(())
+}
+
+/// Whether this thread uses the vanilla weapons.
+pub fn vanilla_weapons() -> bool {
+    TABLE.with(|t| std::ptr::eq(t.get(), &WEAPONS))
 }
 
 /// Kinds of projectile a weapon can launch.
@@ -158,6 +211,7 @@ pub enum AltMode {
     Recall,
 }
 
+#[derive(Clone)]
 pub struct WeaponDef {
     pub name: &'static str,
     pub short: &'static str,
@@ -192,6 +246,15 @@ pub struct WeaponDef {
     pub zoom_fovs: &'static [f32],
     pub fire: FireMode,
     pub alt: AltMode,
+    /// How hitscan shots are drawn.
+    pub beam: Beam,
+    /// Built-in weapon to borrow the model, sounds and effects from (None = itself).
+    pub look: Option<WeaponKind>,
+    /// Mod files replacing the model / fire sound (paths inside the mod content).
+    pub model_file: Option<&'static str>,
+    pub sound_file: Option<&'static str>,
+    /// Muzzle point for a custom model (weapon space).
+    pub muzzle: Option<[f32; 3]>,
 }
 
 const BASE: WeaponDef = WeaponDef {
@@ -217,6 +280,11 @@ const BASE: WeaponDef = WeaponDef {
     zoom_fovs: &[],
     fire: FireMode::Hitscan,
     alt: AltMode::None,
+    beam: Beam::Tracer,
+    look: None,
+    model_file: None,
+    sound_file: None,
+    muzzle: None,
 };
 
 pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
@@ -229,6 +297,7 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
         range: 2.3,
         recoil: 0.05,
         fire: FireMode::Melee,
+        beam: Beam::None,
         ..BASE
     },
     WeaponDef {
@@ -306,6 +375,7 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
         recoil: 0.02,
         speed_scale: 0.95,
         alt: AltMode::Projectiles { kind: ProjectileKind::ShockBall, count: 1, spread: 0.0, fan: false, interval: 0.55, ammo: 1 },
+        beam: Beam::Shock,
         ..BASE
     },
     WeaponDef {
@@ -316,6 +386,7 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
         mag: 150,
         range: 32.0,
         speed_scale: 0.95,
+        beam: Beam::Lightning,
         ..BASE
     },
     WeaponDef {
@@ -332,6 +403,7 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
         penetration: 1.0,
         zoom_fovs: &[30.0, 12.0],
         alt: AltMode::Zoom,
+        beam: Beam::Rail,
         ..BASE
     },
     WeaponDef {
@@ -657,6 +729,133 @@ pub fn step_weapon(
     ev
 }
 
+impl ProjectileKind {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "rocket" => ProjectileKind::Rocket,
+            "grenade" => ProjectileKind::Grenade,
+            "shockball" | "ball" => ProjectileKind::ShockBall,
+            "disc" | "transdisc" => ProjectileKind::TransDisc,
+            "flak" | "flakchunk" | "chunk" => ProjectileKind::FlakChunk,
+            "flakshell" | "shell" => ProjectileKind::FlakShell,
+            _ => return None,
+        })
+    }
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+/// Parse a mod's `weapons.cfg`: sections `[slot]` (a built-in weapon name or
+/// slot number 1-10) followed by `key = value` lines that change that slot.
+/// Anything not mentioned keeps its vanilla value. See MODDING.md.
+pub fn parse_weapon_table(text: &str) -> anyhow::Result<[WeaponDef; WEAPON_COUNT]> {
+    let mut table: [WeaponDef; WEAPON_COUNT] = WEAPONS.clone();
+    let mut current: Option<WeaponKind> = None;
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let err = |m: &str| anyhow::anyhow!("weapons.cfg line {}: {m}", n + 1);
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            current = Some(WeaponKind::parse(name).ok_or_else(|| err(&format!("unknown weapon slot `{name}`")))?);
+            continue;
+        }
+        let w = current.ok_or_else(|| err("put settings under a [weapon] section"))?;
+        let (key, value) = line.split_once('=').ok_or_else(|| err("expected key = value"))?;
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let num = |s: &str| s.parse::<f32>().map_err(|_| err(&format!("`{s}` is not a number")));
+        let one = || words.first().ok_or_else(|| err("missing value")).and_then(|s| num(s));
+        let flag = || Ok::<bool, anyhow::Error>(matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let proj = |s: Option<&&str>| s.and_then(|s| ProjectileKind::parse(s)).ok_or_else(|| err("unknown projectile (rocket grenade shockball disc flak flakshell)"));
+        let d = &mut table[w.index()];
+        match key.as_str() {
+            "name" => d.name = leak(&value.chars().take(24).collect::<String>()),
+            "short" => d.short = leak(&value.to_ascii_uppercase().chars().take(10).collect::<String>()),
+            "damage" => d.damage = one()?.clamp(0.0, 1000.0),
+            "headshot" => d.headshot_mult = one()?.clamp(0.0, 10.0),
+            "falloff" => d.falloff = one()?.clamp(0.1, 1.0),
+            "interval" => d.fire_interval = one()?.clamp(0.02, 10.0),
+            "automatic" => d.automatic = flag()?,
+            "ammo" => d.mag = one()?.clamp(0.0, 999.0) as u16,
+            "deploy" => d.deploy_time = one()?.clamp(0.0, 3.0),
+            "range" => d.range = one()?.clamp(1.0, 1000.0),
+            "spread" => d.base_spread = one()?.clamp(0.0, 0.5),
+            "move_spread" => d.move_spread = one()?.clamp(0.0, 0.5),
+            "air_spread" => d.air_spread = one()?.clamp(0.0, 0.5),
+            "recoil" => d.recoil = one()?.clamp(0.0, 0.5),
+            "speed" => d.speed_scale = one()?.clamp(0.3, 1.5),
+            "penetrates_players" => d.penetrates_players = flag()?,
+            "penetration" => d.penetration = one()?.clamp(0.0, 5.0),
+            "zoom" => {
+                let levels: Vec<f32> = if value.eq_ignore_ascii_case("none") {
+                    Vec::new()
+                } else {
+                    words.iter().map(|s| num(s).map(|v| v.clamp(5.0, 90.0))).collect::<Result<_, _>>()?
+                };
+                d.zoom_fovs = Box::leak(levels.into_boxed_slice());
+            }
+            "fire" => {
+                d.fire = match words.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("hitscan") => FireMode::Hitscan,
+                    Some("melee") => FireMode::Melee,
+                    Some("translocate") => FireMode::Translocate,
+                    Some("pellets") => FireMode::Pellets {
+                        count: num(words.get(1).ok_or_else(|| err("pellets COUNT SPREAD"))?)?.clamp(1.0, 32.0) as u8,
+                        spread: num(words.get(2).ok_or_else(|| err("pellets COUNT SPREAD"))?)?.clamp(0.0, 0.5),
+                    },
+                    Some("projectile") => FireMode::Projectiles {
+                        kind: proj(words.get(1))?,
+                        count: words.get(2).map_or(Ok(1.0), |s| num(s))?.clamp(1.0, 10.0) as u8,
+                        spread: words.get(3).map_or(Ok(0.0), |s| num(s))?.clamp(0.0, 0.5),
+                        fan: words.get(4).is_some_and(|s| s.eq_ignore_ascii_case("fan")),
+                    },
+                    _ => return Err(err("fire = hitscan | pellets N SPREAD | projectile KIND [COUNT SPREAD fan] | melee | translocate")),
+                }
+            }
+            "alt" => {
+                d.alt = match words.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("none") => AltMode::None,
+                    Some("zoom") => AltMode::Zoom,
+                    Some("recall") => AltMode::Recall,
+                    Some("projectile") => AltMode::Projectiles {
+                        kind: proj(words.get(1))?,
+                        count: words.get(2).map_or(Ok(1.0), |s| num(s))?.clamp(1.0, 10.0) as u8,
+                        spread: words.get(3).map_or(Ok(0.0), |s| num(s))?.clamp(0.0, 0.5),
+                        interval: words.get(4).map_or(Ok(0.6), |s| num(s))?.clamp(0.02, 10.0),
+                        ammo: words.get(5).map_or(Ok(1.0), |s| num(s))?.clamp(0.0, 99.0) as u16,
+                        fan: words.get(6).is_some_and(|s| s.eq_ignore_ascii_case("fan")),
+                    },
+                    _ => return Err(err("alt = none | zoom | recall | projectile KIND [COUNT SPREAD INTERVAL AMMO fan]")),
+                }
+            }
+            "beam" => {
+                d.beam = match value.to_ascii_lowercase().as_str() {
+                    "none" => Beam::None,
+                    "tracer" => Beam::Tracer,
+                    "shock" => Beam::Shock,
+                    "lightning" => Beam::Lightning,
+                    "rail" => Beam::Rail,
+                    _ => return Err(err("beam = none | tracer | shock | lightning | rail")),
+                }
+            }
+            "look" => d.look = Some(WeaponKind::parse(value).ok_or_else(|| err("look = a built-in weapon name"))?),
+            "model" => d.model_file = Some(leak(value)),
+            "sound" => d.sound_file = Some(leak(value)),
+            "muzzle" => {
+                let v: Vec<f32> = words.iter().map(|s| num(s)).collect::<Result<_, _>>()?;
+                anyhow::ensure!(v.len() == 3, err("muzzle = x y z"));
+                d.muzzle = Some([v[0], v[1], v[2]]);
+            }
+            other => return Err(err(&format!("unknown setting `{other}`"))),
+        }
+    }
+    Ok(table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +946,39 @@ mod tests {
             assert_eq!(WeaponKind::from_slot(w.slot()), Some(w));
         }
         assert_eq!(WeaponKind::from_slot(10), Some(WeaponKind::Translocator));
+    }
+
+    #[test]
+    fn weapons_cfg_redefines_slots() {
+        let t = parse_weapon_table(
+            "[machinegun]\nname = Pulse Rifle\ndamage = 14 # comment\nbeam = shock\nlook = shock\n\n[6]\nfire = projectile grenade 3 0.09 fan\nzoom = 40 20\n",
+        )
+        .unwrap();
+        let mg = &t[WeaponKind::Machinegun.index()];
+        assert_eq!((mg.name, mg.damage, mg.beam, mg.look), ("Pulse Rifle", 14.0, Beam::Shock, Some(WeaponKind::Shock)));
+        assert_eq!(t[WeaponKind::Grenade.index()].fire, FireMode::Projectiles { kind: ProjectileKind::Grenade, count: 3, spread: 0.09, fan: true });
+        assert_eq!(t[WeaponKind::Grenade.index()].zoom_fovs, &[40.0, 20.0]);
+        assert_eq!(t[WeaponKind::Railgun.index()].damage, 85.0, "untouched slots stay vanilla");
+        // Silly values are clamped, mistakes are reported with a line number.
+        assert_eq!(parse_weapon_table("[rail]\ndamage = 99999").unwrap()[8].damage, 1000.0);
+        let err = parse_weapon_table("[rail]\ndamage = lots").err().unwrap().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(parse_weapon_table("damage = 5").is_err(), "needs a section");
+        assert!(parse_weapon_table("[bfg]\n").is_err(), "unknown slot");
+        assert!(parse_weapon_table("[rail]\nwallhack = 1").is_err(), "unknown key");
+    }
+
+    #[test]
+    fn weapon_table_is_per_thread() {
+        std::thread::spawn(|| {
+            set_weapon_table(Some("[hammer]\nname = Big Stick")).unwrap();
+            assert_eq!(WeaponKind::Hammer.def().name, "Big Stick");
+            assert!(!vanilla_weapons());
+            set_weapon_table(None).unwrap();
+            assert!(vanilla_weapons());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(WeaponKind::Hammer.def().name, "Impact Hammer");
     }
 }

@@ -624,3 +624,68 @@ fn bots_fight_on_foundry_without_drowning_in_lava() {
     assert!(kills >= 5, "bots should fight: {kills} kills");
     assert!(lava * 3 <= kills as usize + 3, "too many lava deaths: {lava} vs {kills} kills");
 }
+
+#[test]
+fn modded_server_sends_weapons_and_content() {
+    let cfg = ServerConfig { mods: vec!["example".into()], map_name: Some("pit".into()), ..Default::default() };
+    let (mut server, addr, mut sock) = local_server(cfg);
+    assert_eq!(server.map.name, "The Pit");
+    // The server thread uses the mod's weapons.
+    assert_eq!(WeaponKind::Machinegun.def().name, "Pulse Rifle");
+    sock.send(addr, &ClientMsg::Query { nonce: 1 }).unwrap();
+    sock.send(addr, &ClientMsg::Connect { version: PROTOCOL_VERSION, name: "modder".into(), password: String::new() }).unwrap();
+    let (mut weapons, mut content, mut mods) = (String::new(), Vec::new(), Vec::new());
+    for _ in 0..20 {
+        for m in pump(&mut server, &mut sock) {
+            match m {
+                ServerMsg::Welcome { weapons: w, content: c, .. } => (weapons, content) = (w, c),
+                ServerMsg::Info(i) => mods = i.mods,
+                _ => {}
+            }
+        }
+    }
+    assert!(weapons.contains("Pulse Rifle") && !content.is_empty());
+    assert_eq!(mods, vec!["Example Mod 1.0".to_string()]);
+    // Download every file and check it matches.
+    let mut files: Vec<Vec<u8>> = content.iter().map(|c| vec![0; c.size as usize]).collect();
+    for (i, c) in content.iter().enumerate() {
+        for chunk in 0..(c.size as usize).div_ceil(1024) as u32 {
+            sock.send(addr, &ClientMsg::Download { index: i as u16, chunk }).unwrap();
+        }
+        for _ in 0..10 {
+            for m in pump(&mut server, &mut sock) {
+                if let ServerMsg::Chunk { index, chunk, data } = m {
+                    let start = chunk as usize * 1024;
+                    files[index as usize][start..start + data.len()].copy_from_slice(&data);
+                }
+            }
+        }
+    }
+    for (c, f) in content.iter().zip(&files) {
+        assert_eq!(super::mods::content_hash(f), c.hash, "{} arrived intact", c.name);
+    }
+}
+
+#[test]
+fn mod_weapons_change_damage_and_fire_modes() {
+    // Runs on its own thread so the modded table doesn't leak into other tests.
+    std::thread::spawn(|| {
+        let mut server = quiet_server(ServerConfig { mods: vec!["example".into()], ..Default::default() });
+        server.set_bot_count(2);
+        for p in server.players.iter_mut() {
+            p.protected = 0.0;
+            p.bot = None;
+        }
+        server.players[0].state.mv.pos = Vec3::new(-20.0, 0.0, 30.0);
+        server.players[1].state.mv.pos = Vec3::new(-14.0, 0.0, 30.0);
+        let target = server.players[1].state.mv.pos + Vec3::Y * 1.0;
+        server.fire(0, shot_at(&server, 0, target, WeaponKind::Machinegun, false), server.tick as f32);
+        assert_eq!(server.players[1].state.health, 86, "Pulse Rifle does 14");
+        server.fire(0, shot_at(&server, 0, target + Vec3::Y * 4.0, WeaponKind::Grenade, false), server.tick as f32);
+        assert_eq!(server.projectiles.len(), 3, "Cluster Launcher fires three");
+    })
+    .join()
+    .unwrap();
+    // This thread still has vanilla weapons.
+    assert_eq!(WeaponKind::Machinegun.def().name, "Machinegun");
+}

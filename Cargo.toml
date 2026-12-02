@@ -19,9 +19,9 @@ log = "0.4"
 env_logger = "0.11"
 # Server plugins (Lua 5.4, compiled in; no system Lua needed).
 mlua = { version = "0.9", features = ["lua54", "vendored", "send"] }
+# Decoding mod textures.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.dev.package."*"]
 opt-level = 2
 
-[dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }

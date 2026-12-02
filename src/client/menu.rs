@@ -188,7 +188,7 @@ impl Menu {
     fn host(&mut self, g: &mut Gui, settings: &mut Settings) -> MenuAction {
         let s = g.s;
         let (x, y0, pw) = (44.0 * s, 150.0 * s, 520.0 * s);
-        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 514.0 * s);
+        g.panel(x - 16.0 * s, y0 - 16.0 * s, pw + 32.0 * s, 558.0 * s);
         let mut y = y0;
         g.label(x, y, 18.0, TEXT, "HOST GAME");
         y += 40.0 * s;
@@ -203,14 +203,27 @@ impl Menu {
             bx += bw + 8.0 * s;
         }
         y += 48.0 * s;
-        // Map: each built-in map, or all of them in rotation.
-        let mut choices: Vec<&str> = crate::shared::map::BUILTIN_MAPS.iter().map(|(n, _)| *n).collect();
-        choices.push("rotation");
+        // Mods: none, one folder from mods/, or all of them.
+        let mut mods = vec!["none".to_string()];
+        mods.extend(mod_folders());
+        if mods.len() > 2 {
+            mods.push("all".into());
+        }
+        let cur = mods.iter().position(|m| *m == settings.host_mods).unwrap_or(0);
+        let d = g.stepper(x, y, pw, "MODS", &mods[cur].to_ascii_uppercase());
+        if d != 0 {
+            settings.host_mods = mods[(cur as i32 + d).rem_euclid(mods.len() as i32) as usize].clone();
+        }
+        y += 44.0 * s;
+        // Map: each built-in map, the chosen mods' maps, or all built-ins in rotation.
+        let mut choices: Vec<String> = crate::shared::map::BUILTIN_MAPS.iter().map(|(n, _)| n.to_string()).collect();
+        choices.extend(mod_maps(&settings.host_mods));
+        choices.push("rotation".into());
         let cur = choices.iter().position(|c| *c == settings.host_map).unwrap_or(0);
         let d = g.stepper(x, y, pw, "MAP", &choices[cur].to_ascii_uppercase());
         if d != 0 {
             let n = choices.len() as i32;
-            settings.host_map = choices[(cur as i32 + d).rem_euclid(n) as usize].to_string();
+            settings.host_map = choices[(cur as i32 + d).rem_euclid(n) as usize].clone();
         }
         y += 44.0 * s;
         match g.stepper(x, y, pw, "BOTS", &format!("{}", settings.host_bots)) {
@@ -274,8 +287,9 @@ impl Menu {
             let color = if ok { TEXT } else { DIM };
             let lock = if e.info.password { " [PW]" } else { "" };
             let tag = if e.lan { "" } else { " *" };
+            let modded = if e.info.mods.is_empty() { "" } else { " [MODS]" };
             let ty = y + 8.0 * s;
-            g.label(cols[0], ty, 12.0, color, &format!("{}{lock}{tag}", e.info.name));
+            g.label(cols[0], ty, 12.0, color, &format!("{}{lock}{modded}{tag}", e.info.name));
             g.label(cols[1], ty, 12.0, color, &e.info.map);
             g.label(cols[2], ty, 12.0, color, e.info.mode.short());
             g.label(cols[3], ty, 12.0, color, &format!("{}/{} +{}b", e.info.players, e.info.max_players, e.info.bots));
@@ -325,6 +339,36 @@ impl Menu {
         self.back(g);
         MenuAction::None
     }
+}
+
+/// Mod folders under `mods/`.
+pub fn mod_folders() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("mods") else { return Vec::new() };
+    let mut v: Vec<String> = entries.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    v.sort();
+    v
+}
+
+/// Map names from the chosen mods ("none", a folder, or "all").
+pub fn mod_maps(mods: &str) -> Vec<String> {
+    let folders = match mods {
+        "none" | "" => return Vec::new(),
+        "all" => mod_folders(),
+        one => vec![one.to_string()],
+    };
+    let mut maps = Vec::new();
+    for f in folders {
+        if let Ok(entries) = std::fs::read_dir(format!("mods/{f}/maps")) {
+            for e in entries.filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "map") {
+                    maps.push(p.file_stem().unwrap().to_string_lossy().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    maps.sort();
+    maps
 }
 
 /// Settings rows (308 px tall at scale 1). Returns true if anything changed.

@@ -1,6 +1,8 @@
 //! The game client: main menu, input, prediction, interpolation, rendering and HUD.
 
+mod content;
 mod hud;
+mod hudmods;
 mod menu;
 mod models;
 mod settings;
@@ -16,13 +18,15 @@ use crate::shared::map::{Map, DEFAULT_MAP};
 use crate::shared::movement::{MoveConfig, CROUCH_EYE, STAND_EYE};
 use crate::shared::player::{buttons, freeze_cmd, hitboxes, ray_player, simulate, PlayerState, SimEvents, UserCmd};
 use crate::shared::protocol::{tricks, Announcement, ClientMsg, GameEvent, NetPlayer, RoundInfo, ServerMsg, Snapshot};
+use content::{Downloader, ModContent};
+use hudmods::{HudInfo, HudMods};
 use rust_engine::audio::Loop;
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::map::ItemKind;
 use crate::shared::projectile::{advance, translocate_destination, ProjState};
 use crate::shared::protocol::NetProjectile;
 use crate::shared::weapons::ProjectileKind;
-use crate::shared::weapons::{current_spread, recoil_offset, spread_dirs, AltMode, FireMode, WeaponKind};
+use crate::shared::weapons::{current_spread, recoil_offset, spread_dirs, AltMode, Beam, FireMode, WeaponKind};
 use crate::shared::{DEFAULT_PORT, PROTOCOL_ID, PROTOCOL_VERSION, TICK_DT, UNITS_PER_METER};
 use hud::{color_for, HudState, HudView, KillFeedEntry};
 use menu::{Menu, MenuAction};
@@ -46,7 +50,7 @@ pub enum Startup {
     Menu,
     /// Model viewer: every outfit in every animation pose.
     Showcase,
-    Host(ServerConfig),
+    Host(Box<ServerConfig>),
     Connect { addr: SocketAddr, password: String },
 }
 
@@ -102,6 +106,12 @@ pub struct ClientGame {
     move_cfg: MoveConfig,
     map: Option<Map>,
     server_name: String,
+    /// Client-side HUD mods (~/.config/strafe/hud) and the parts they hide.
+    hud_mods: Option<HudMods>,
+    hud_hidden: Vec<String>,
+    /// Mod content being downloaded from the server, and content in use.
+    download: Option<Downloader>,
+    content: Option<ModContent>,
     visuals: Option<Visuals>,
     sounds: Sounds,
     /// Background music and ambience loops (wind, lava, torch, heartbeat).
@@ -179,6 +189,21 @@ impl ClientGame {
     pub fn new(settings: Settings, startup: Startup, sim: NetSim) -> anyhow::Result<Self> {
         let mut socket = NetSocket::bind("0.0.0.0:0", PROTOCOL_ID)?;
         socket.sim = sim;
+        // Client-side HUD mods.
+        let mut hud_mods = None;
+        let mut hud_hidden = Vec::new();
+        if let Some(dir) = hudmods::hud_dir().filter(|d| d.is_dir()) {
+            match HudMods::new() {
+                Ok(mut m) => {
+                    m.load_dir(&dir);
+                    hud_hidden = m.hidden_list();
+                    if !m.loaded.is_empty() {
+                        hud_mods = Some(m);
+                    }
+                }
+                Err(e) => log::warn!("HUD mods unavailable: {e}"),
+            }
+        }
         Ok(Self {
             settings,
             socket,
@@ -194,6 +219,10 @@ impl ClientGame {
             server_name: String::new(),
             visuals: None,
             sounds: Sounds::new(),
+            download: None,
+            content: None,
+            hud_mods,
+            hud_hidden,
             music: None,
             ambience: [None, None, None, None],
             hud: HudState::default(),
@@ -297,7 +326,61 @@ impl ClientGame {
 
     // ------------------------------------------------------------- sessions
 
+    /// Switch to a server's mod content (`None` = vanilla look and sound).
+    fn use_content(&mut self, ctx: &mut Context, content: Option<ModContent>, reload_map: bool) {
+        if self.sounds.modded {
+            self.sounds = Sounds::new();
+            self.restart_loops();
+        }
+        if let Some(c) = &content {
+            if self.sounds.apply_content(c) {
+                self.restart_loops();
+            }
+        }
+        if let Some(v) = self.visuals.as_mut() {
+            v.apply_content(ctx, content.as_ref());
+        }
+        self.content = content;
+        if reload_map {
+            if let Some(src) = self.map.as_ref().map(|m| m.source.clone()) {
+                let _ = self.load_map(ctx, &src);
+            }
+        }
+    }
+
+    /// Music and ambience restart (picking up replaced sounds).
+    fn restart_loops(&mut self) {
+        self.music = None;
+        self.ambience = [None, None, None, None];
+    }
+
+    /// Request mod content chunks; apply the content once it's all here.
+    fn update_download(&mut self, ctx: &mut Context) {
+        let Some(d) = &mut self.download else { return };
+        let requests = d.requests();
+        let done = d.done();
+        for r in requests {
+            self.send(&r);
+        }
+        if done {
+            let d = self.download.take().unwrap();
+            match d.finish() {
+                Ok(content) => {
+                    let n = content.files.len();
+                    self.use_content(ctx, Some(content), true);
+                    self.push_info(format!("Loaded {n} mod files"), [0.6, 0.9, 1.0]);
+                }
+                Err(e) => self.push_info(format!("Mod download failed: {e}"), [1.0, 0.4, 0.3]),
+            }
+        }
+    }
+
     fn reset_session(&mut self, ctx: &mut Context) {
+        self.download = None;
+        let _ = crate::shared::weapons::set_weapon_table(None);
+        if self.content.is_some() || self.sounds.modded || !crate::shared::weapons::vanilla_weapons() {
+            self.use_content(ctx, None, false);
+        }
         self.pending.clear();
         self.snapshots.clear();
         self.projectiles.clear();
@@ -358,10 +441,15 @@ impl ClientGame {
         };
         let mut cfg = cfg;
         let all: Vec<String> = crate::shared::map::BUILTIN_MAPS.iter().map(|(n, _)| n.to_string()).collect();
+        if st.host_mods != "none" && !st.host_mods.is_empty() {
+            cfg.mods = vec![st.host_mods.clone()];
+        }
         if st.host_map == "rotation" {
             cfg.rotation = all;
-        } else if let Ok(src) = crate::shared::map::map_source(&st.host_map) {
-            cfg.map_source = src;
+        } else {
+            // Built-in maps resolve now; mod maps once the server loads its mods.
+            let known = crate::shared::map::BUILTIN_MAPS.iter().any(|(n, _)| *n == st.host_map) || menu::mod_maps(&st.host_mods).contains(&st.host_map);
+            cfg.map_name = Some(if known { st.host_map.clone() } else { "arena".into() });
         }
         self.host(ctx, cfg);
     }
@@ -403,9 +491,18 @@ impl ClientGame {
                 continue;
             }
             match msg {
-                ServerMsg::Welcome { id, map, cfg, server_name, mode, .. } => {
+                ServerMsg::Welcome { id, map, cfg, server_name, mode, weapons, content, .. } => {
                     let Phase::Connecting { addr, .. } = &self.phase else { continue };
                     let addr = *addr;
+                    // The server's (possibly modded) weapons, for prediction and visuals.
+                    if let Err(e) = crate::shared::weapons::set_weapon_table(Some(&weapons)) {
+                        self.disconnect(ctx, Some(format!("Bad weapons from server: {e}")));
+                        continue;
+                    }
+                    self.use_content(ctx, None, false);
+                    if !content.is_empty() {
+                        self.download = Some(Downloader::new(content));
+                    }
                     match self.load_map(ctx, &map) {
                         Ok(()) => {
                             self.my_id = id;
@@ -436,6 +533,11 @@ impl ClientGame {
                 }
                 ServerMsg::Info(_) => {}
                 ServerMsg::MoveConfig(cfg) => self.move_cfg = cfg,
+                ServerMsg::Chunk { index, chunk, data } => {
+                    if let Some(d) = &mut self.download {
+                        d.on_chunk(index, chunk, &data);
+                    }
+                }
             }
         }
     }
@@ -612,19 +714,21 @@ impl ClientGame {
                     if let Some(r) = remote {
                         v.on_remote_shot(ctx, shooter, &r.pose(true));
                     }
-                    match weapon {
-                        WeaponKind::Shock | WeaponKind::Lightning | WeaponKind::Railgun => v.beam(ctx, muzzle, to, weapon),
-                        WeaponKind::Hammer => {
+                    let melee = weapon.def().fire == FireMode::Melee;
+                    match weapon.def().beam {
+                        _ if melee => {
                             if !impacts.is_empty() || to.distance(from) < weapon.def().range - 0.01 {
                                 v.hammer_blast(ctx, to);
                             }
                         }
-                        _ => {
+                        Beam::Shock | Beam::Lightning | Beam::Rail => v.beam(ctx, muzzle, to, weapon.def().beam),
+                        Beam::None => {}
+                        Beam::Tracer => {
                             v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.85, 0.5));
                             v.muzzle_flash(ctx, muzzle, (to - from).normalize_or(Vec3::NEG_Z), weapon);
                         }
                     }
-                    if weapon != WeaponKind::Hammer {
+                    if !melee {
                         for (p, n) in impacts {
                             v.impact(ctx, p, n);
                         }
@@ -1051,7 +1155,7 @@ impl ClientGame {
             // Heavier guns kick the viewmodel harder and shake the screen.
             self.anim.kick = (def.recoil / 0.03).clamp(0.5, 2.2);
             self.punch += def.recoil * 0.6;
-            let shake = match (shot.weapon, shot.alt) {
+            let shake = match (shot.weapon.look(), shot.alt) {
                 (WeaponKind::Shotgun, _) => 0.38,
                 (WeaponKind::Flak, _) | (WeaponKind::Railgun, false) => 0.3,
                 (WeaponKind::Rocket, true) => 0.42,
@@ -1063,7 +1167,7 @@ impl ClientGame {
             };
             self.shake = (self.shake + shake).min(1.0);
             self.inspect_t = None;
-            match shot.weapon {
+            match shot.weapon.look() {
                 WeaponKind::Hammer => self.slash_t = Some(0.0),
                 WeaponKind::Railgun | WeaponKind::Shotgun => self.bolt_t = Some(0.0),
                 _ => {}
@@ -1163,14 +1267,15 @@ impl ClientGame {
                 }
                 if let Some(v) = self.visuals.as_mut() {
                     let to = shot.origin + shot.dir * end_dist;
-                    match shot.weapon {
-                        WeaponKind::Shock | WeaponKind::Lightning | WeaponKind::Railgun => v.beam(ctx, muzzle, to, shot.weapon),
-                        _ => {
+                    match def.beam {
+                        Beam::Shock | Beam::Lightning | Beam::Rail => v.beam(ctx, muzzle, to, def.beam),
+                        Beam::None => {}
+                        Beam::Tracer => {
                             v.tracer(ctx, muzzle, to, Vec3::new(1.0, 0.9, 0.6));
                             v.muzzle_flash(ctx, muzzle, shot.dir, shot.weapon);
                         }
                     }
-                    if shot.weapon != WeaponKind::Lightning {
+                    if def.beam != Beam::Lightning {
                         for (p, n) in path.impacts.iter().filter(|(p, _)| p.distance(shot.origin) <= end_dist + 0.01) {
                             v.impact(ctx, *p, *n);
                         }
@@ -1472,7 +1577,10 @@ impl ClientGame {
             Phase::Connecting { addr, elapsed, .. } => {
                 Some(format!("Connecting to {addr}{}", ".".repeat((*elapsed * 2.0) as usize % 4)))
             }
-            _ => None,
+            _ => self.download.as_ref().map(|d| {
+                let pct = d.received() as f32 / d.total.max(1) as f32 * 100.0;
+                format!("Downloading mod content {pct:.0}%  ({:.1} / {:.1} MB)", d.received() as f32 / 1e6, d.total as f32 / 1e6)
+            }),
         };
         self.draw_nametags(ctx);
         let w = &self.pred.weapon;
@@ -1511,8 +1619,30 @@ impl ClientGame {
             my_team: self.my_team(),
             spectating,
             server_name: self.server_name.clone(),
+            hidden: &self.hud_hidden,
         };
         hud::draw(&mut ctx.ui, &self.hud, &view);
+        if let Some(mods) = &mut self.hud_mods {
+            let me = self.roster.iter().find(|p| p.id == self.my_id);
+            let info = HudInfo {
+                health: self.pred.health,
+                armor: self.pred.armor,
+                ammo: w.mags[w.current.index()],
+                weapon: w.current.def().name,
+                slot: w.current.slot(),
+                speed: self.pred.mv.horizontal_speed() * UNITS_PER_METER,
+                alive: self.pred.alive,
+                kills: me.map_or(0, |p| p.kills),
+                deaths: me.map_or(0, |p| p.deaths),
+                score: me.map_or(0, |p| p.score),
+                time_left: self.time_left,
+                zoom: w.zoom,
+                fps: ctx.time.fps(),
+                ping: self.rtt,
+                mode: self.mode.short(),
+            };
+            mods.draw(&mut ctx.ui, &info);
+        }
         if let Some((text, team)) = &self.chat {
             let size = ctx.ui.size();
             let s = (size.y / 720.0).max(0.6);
@@ -1671,7 +1801,7 @@ impl Game for ClientGame {
         // The default map is the menu backdrop.
         let _ = self.load_map(ctx, DEFAULT_MAP);
         match self.startup.take() {
-            Some(Startup::Host(cfg)) => self.host(ctx, cfg),
+            Some(Startup::Host(cfg)) => self.host(ctx, *cfg),
             Some(Startup::Connect { addr, password }) => self.connect(ctx, addr, password),
             Some(Startup::Showcase) => {
                 let stage = "name Showcase\nsun -0.5 -1 -0.7\nambient 0.45\nsunlight 2.2\nsky q_sky\nfog 0.06 0.04 0.04 0.01\ntex q_floor 2\ncolor 1 1 1\nbox -30 -1 -30 30 0 30\ntorch -3 1.5 -5 1\ntorch 3 1.5 -5 6\n";
@@ -1776,6 +1906,7 @@ impl Game for ClientGame {
                 self.update_menu_camera(ctx, dt);
             }
             Phase::Playing => {
+                self.update_download(ctx);
                 self.tick_acc += dt;
                 let mut n = 0;
                 while self.tick_acc >= TICK_DT && n < 8 {

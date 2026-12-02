@@ -73,6 +73,8 @@ pub struct HudView<'a> {
     /// Camera position and yaw (for the damage direction markers).
     pub eye: Vec3,
     pub yaw: f32,
+    /// Built-in parts hidden by HUD mods.
+    pub hidden: &'a [String],
     pub alive: bool,
     pub health: i32,
     pub armor: i32,
@@ -123,7 +125,7 @@ fn with_alpha(c: [f32; 3], a: f32) -> Color {
 /// Verb phrase for a kill message, varied per weapon.
 fn obituary(e: &KillFeedEntry) -> &'static str {
     let pick = (e.killer.len() + e.victim.len() + e.tricks as usize) % 2;
-    match (e.weapon, pick) {
+    match (e.weapon.look(), pick) {
         (WeaponKind::Hammer, 0) => "was pulped by",
         (WeaponKind::Hammer, _) => "got hammered by",
         (WeaponKind::Machinegun, 0) => "was perforated by",
@@ -181,6 +183,8 @@ fn diag(ui: &mut Ui, x: f32, y: f32, dx: f32, dy: f32, len: f32, t: f32, color: 
 }
 
 pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
+    // HUD mods can hide built-in parts.
+    let hide = |e: &str| v.hidden.iter().any(|h| h == e);
     let size = ui.size();
     let (w, h) = (size.x, size.y);
     let s = (h / 720.0).max(0.6);
@@ -194,7 +198,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     // ---- scope or crosshair ----
-    if v.alive && v.zoom > 0 && v.weapon == WeaponKind::Railgun {
+    if v.alive && v.zoom > 0 && !v.weapon.def().zoom_fovs.is_empty() {
         let r = h * 0.46;
         let black = [0.0, 0.0, 0.0, 1.0];
         ui.rect(0.0, 0.0, w, cy - r, black);
@@ -210,7 +214,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
         }
         ui.rect(cx - r, cy - 0.5 * s, 2.0 * r, 1.0 * s.max(1.0), black);
         ui.rect(cx - 0.5 * s, cy - r, 1.0 * s.max(1.0), 2.0 * r, black);
-    } else if v.alive {
+    } else if v.alive && !hide("crosshair") {
         let gap = 4.0 * s + v.spread_px;
         let len = 7.0 * s;
         let t = (2.0 * s).round().max(1.0);
@@ -227,7 +231,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     // ---- damage direction: red arcs around the crosshair pointing at attackers ----
-    if v.alive {
+    if v.alive && !hide("damage") {
         let fwd = Vec3::new(v.yaw.sin(), 0.0, -v.yaw.cos());
         let right = Vec3::new(v.yaw.cos(), 0.0, v.yaw.sin());
         let radius = 110.0 * s;
@@ -245,7 +249,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     // ---- hitmarker ----
-    if hud.hitmarker > 0.0 {
+    if hud.hitmarker > 0.0 && !hide("hitmarker") {
         let a = (hud.hitmarker / 0.25).min(1.0);
         let c = if hud.hitmarker_head { [1.0, 0.25, 0.2, a] } else { [1.0, 1.0, 1.0, a] };
         let (o, l, t) = (6.0 * s, 9.0 * s, 2.0 * s);
@@ -256,7 +260,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     }
 
     // ---- damage flash ----
-    if hud.damage_flash > 0.0 {
+    if hud.damage_flash > 0.0 && !hide("damage") {
         let a = hud.damage_flash.min(1.0) * 0.45;
         let b = 40.0 * s;
         for i in 0..4 {
@@ -274,90 +278,98 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     // ---- status bar: brown stone bar with face, health and ammo ----
     let bar_h = 58.0 * s;
     let by = h - bar_h;
-    ui.rect(0.0, by, w, bar_h, [0.17, 0.12, 0.08, 0.96]);
-    ui.rect(0.0, by, w, 3.0 * s, [0.45, 0.33, 0.2, 1.0]);
-    ui.rect(0.0, by + 3.0 * s, w, 2.0 * s, [0.08, 0.05, 0.03, 1.0]);
-    for i in 0..((w / (64.0 * s)) as i32 + 1) {
-        // Riveted panel seams.
-        let x = i as f32 * 64.0 * s;
-        ui.rect(x, by + 5.0 * s, 2.0 * s, bar_h, [0.1, 0.07, 0.05, 0.8]);
-        ui.rect(x + 6.0 * s, by + 10.0 * s, 3.0 * s, 3.0 * s, [0.5, 0.4, 0.28, 0.9]);
-    }
-    if v.alive {
-        let fx = cx - 150.0 * s;
-        draw_face(ui, fx, by + 9.0 * s, 5.0 * s, v.health);
-        if v.armor > 0 {
-            // Armor: a little shield and the number, left of the face.
-            let ax0 = fx - 120.0 * s;
-            let col = if v.armor > 100 { [1.0, 0.45, 0.25, 0.95] } else { [0.95, 0.8, 0.35, 0.95] };
-            ui.rect(ax0, by + 17.0 * s, 16.0 * s, 18.0 * s, col);
-            ui.rect(ax0 + 3.0 * s, by + 35.0 * s, 10.0 * s, 4.0 * s, col);
-            ui.rect(ax0 + 4.0 * s, by + 21.0 * s, 8.0 * s, 10.0 * s, [0.17, 0.12, 0.08, 1.0]);
-            ui.text_shadow(ax0 + 22.0 * s, by + 18.0 * s, 24.0 * s, col, &format!("{}", v.armor));
+    if !hide("status") {
+        ui.rect(0.0, by, w, bar_h, [0.17, 0.12, 0.08, 0.96]);
+        ui.rect(0.0, by, w, 3.0 * s, [0.45, 0.33, 0.2, 1.0]);
+        ui.rect(0.0, by + 3.0 * s, w, 2.0 * s, [0.08, 0.05, 0.03, 1.0]);
+        for i in 0..((w / (64.0 * s)) as i32 + 1) {
+            // Riveted panel seams.
+            let x = i as f32 * 64.0 * s;
+            ui.rect(x, by + 5.0 * s, 2.0 * s, bar_h, [0.1, 0.07, 0.05, 0.8]);
+            ui.rect(x + 6.0 * s, by + 10.0 * s, 3.0 * s, 3.0 * s, [0.5, 0.4, 0.28, 0.9]);
         }
-        let hc = if v.health > 25 { AMBER } else { LOW };
-        ui.text_shadow(fx + 52.0 * s, by + 14.0 * s, 32.0 * s, hc, &format!("{:>3}", v.health.max(0)));
+        if v.alive {
+            let fx = cx - 150.0 * s;
+            draw_face(ui, fx, by + 9.0 * s, 5.0 * s, v.health);
+            if v.armor > 0 {
+                // Armor: a little shield and the number, left of the face.
+                let ax0 = fx - 120.0 * s;
+                let col = if v.armor > 100 { [1.0, 0.45, 0.25, 0.95] } else { [0.95, 0.8, 0.35, 0.95] };
+                ui.rect(ax0, by + 17.0 * s, 16.0 * s, 18.0 * s, col);
+                ui.rect(ax0 + 3.0 * s, by + 35.0 * s, 10.0 * s, 4.0 * s, col);
+                ui.rect(ax0 + 4.0 * s, by + 21.0 * s, 8.0 * s, 10.0 * s, [0.17, 0.12, 0.08, 1.0]);
+                ui.text_shadow(ax0 + 22.0 * s, by + 18.0 * s, 24.0 * s, col, &format!("{}", v.armor));
+            }
+            let hc = if v.health > 25 { AMBER } else { LOW };
+            ui.text_shadow(fx + 52.0 * s, by + 14.0 * s, 32.0 * s, hc, &format!("{:>3}", v.health.max(0)));
 
-        let def = v.weapon.def();
-        let ax = cx + 70.0 * s;
-        ui.text_shadow(ax, by + 10.0 * s, 10.0 * s, [0.75, 0.6, 0.4, 1.0], def.short);
-        if def.mag > 0 {
-            let ammo_color = if v.mag == 0 { LOW } else { AMBER };
-            let mag = if v.reloading { " --".to_string() } else { format!("{:>3}", v.mag) };
-            ui.text_shadow(ax, by + 22.0 * s, 28.0 * s, ammo_color, &mag);
-            if def.reserve > 0 {
-                ui.text_shadow(ax + 100.0 * s, by + 30.0 * s, 16.0 * s, [0.75, 0.6, 0.4, 1.0], &format!("/{}", v.reserve));
+            let def = v.weapon.def();
+            let ax = cx + 70.0 * s;
+            ui.text_shadow(ax, by + 10.0 * s, 10.0 * s, [0.75, 0.6, 0.4, 1.0], def.short);
+            if def.mag > 0 {
+                let ammo_color = if v.mag == 0 { LOW } else { AMBER };
+                let mag = if v.reloading { " --".to_string() } else { format!("{:>3}", v.mag) };
+                ui.text_shadow(ax, by + 22.0 * s, 28.0 * s, ammo_color, &mag);
+                if def.reserve > 0 {
+                    ui.text_shadow(ax + 100.0 * s, by + 30.0 * s, 16.0 * s, [0.75, 0.6, 0.4, 1.0], &format!("/{}", v.reserve));
+                }
+            }
+            if !hide("inventory") {
+                // Quake-style inventory: a box per weapon, lit if owned.
+                let inv = v.inventory;
+                let slot_w = 22.0 * s;
+                let ix = cx + 190.0 * s;
+                for (k, wk) in crate::shared::weapons::WeaponKind::ALL.iter().enumerate() {
+                    let x = ix + k as f32 * (slot_w + 3.0 * s);
+                    let owned = inv.owns(*wk);
+                    let empty = wk.def().mag > 0 && inv.mags[wk.index()] == 0;
+                    let current = *wk == v.weapon;
+                    let bg = if current { [0.55, 0.38, 0.16, 1.0] } else { [0.1, 0.07, 0.05, 0.9] };
+                    ui.rect(x, by + 14.0 * s, slot_w, 26.0 * s, bg);
+                    ui.rect_outline(x, by + 14.0 * s, slot_w, 26.0 * s, 1.0 * s, [0.45, 0.33, 0.2, 1.0]);
+                    let col = if !owned { [0.3, 0.24, 0.18, 0.8] } else if empty { LOW } else { AMBER };
+                    let label = if *wk == crate::shared::weapons::WeaponKind::Translocator { "0".to_string() } else { wk.slot().to_string() };
+                    ui.text_centered(x + slot_w * 0.5, by + 19.0 * s, 10.0 * s, col, &label);
+                    if owned && wk.def().mag > 0 {
+                        let frac = inv.mags[wk.index()] as f32 / wk.def().mag as f32;
+                        ui.rect(x + 2.0 * s, by + 34.0 * s, (slot_w - 4.0 * s) * frac.min(1.0), 3.0 * s, col);
+                    }
+                }
+            }
+            // Impact hammer charge meter under the crosshair.
+            if v.weapon.def().fire == crate::shared::weapons::FireMode::Melee && v.inventory.charge > 0.0 {
+                let frac = v.inventory.charge / crate::shared::weapons::HAMMER_CHARGE;
+                let (mw, mh) = (80.0 * s, 6.0 * s);
+                ui.rect(cx - mw * 0.5, cy + 30.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.6]);
+                let col = if frac >= 1.0 { [1.0, 0.3, 0.15, 0.95] } else { AMBER };
+                ui.rect(cx - mw * 0.5, cy + 30.0 * s, mw * frac, mh, col);
+            }
+            if v.mode.is_team() && v.my_team != Team::None {
+                let c = v.my_team.color();
+                ui.rect(16.0 * s, by + 18.0 * s, 24.0 * s, 24.0 * s, [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7, 1.0]);
+                ui.rect_outline(16.0 * s, by + 18.0 * s, 24.0 * s, 24.0 * s, 2.0 * s, [0.45, 0.33, 0.2, 1.0]);
+            }
+            if v.reloading {
+                ui.text_centered(cx, cy + 40.0 * s, 14.0 * s, AMBER, "RELOADING");
             }
         }
-        // Quake-style inventory: a box per weapon, lit if owned.
-        let inv = v.inventory;
-        let slot_w = 22.0 * s;
-        let ix = cx + 190.0 * s;
-        for (k, wk) in crate::shared::weapons::WeaponKind::ALL.iter().enumerate() {
-            let x = ix + k as f32 * (slot_w + 3.0 * s);
-            let owned = inv.owns(*wk);
-            let empty = wk.def().mag > 0 && inv.mags[wk.index()] == 0;
-            let current = *wk == v.weapon;
-            let bg = if current { [0.55, 0.38, 0.16, 1.0] } else { [0.1, 0.07, 0.05, 0.9] };
-            ui.rect(x, by + 14.0 * s, slot_w, 26.0 * s, bg);
-            ui.rect_outline(x, by + 14.0 * s, slot_w, 26.0 * s, 1.0 * s, [0.45, 0.33, 0.2, 1.0]);
-            let col = if !owned { [0.3, 0.24, 0.18, 0.8] } else if empty { LOW } else { AMBER };
-            let label = if *wk == crate::shared::weapons::WeaponKind::Translocator { "0".to_string() } else { wk.slot().to_string() };
-            ui.text_centered(x + slot_w * 0.5, by + 19.0 * s, 10.0 * s, col, &label);
-            if owned && wk.def().mag > 0 {
-                let frac = inv.mags[wk.index()] as f32 / wk.def().mag as f32;
-                ui.rect(x + 2.0 * s, by + 34.0 * s, (slot_w - 4.0 * s) * frac.min(1.0), 3.0 * s, col);
-            }
-        }
-        // Impact hammer charge meter under the crosshair.
-        if v.weapon == crate::shared::weapons::WeaponKind::Hammer && inv.charge > 0.0 {
-            let frac = inv.charge / crate::shared::weapons::HAMMER_CHARGE;
-            let (mw, mh) = (80.0 * s, 6.0 * s);
-            ui.rect(cx - mw * 0.5, cy + 30.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.6]);
-            let col = if frac >= 1.0 { [1.0, 0.3, 0.15, 0.95] } else { AMBER };
-            ui.rect(cx - mw * 0.5, cy + 30.0 * s, mw * frac, mh, col);
-        }
-        if v.mode.is_team() && v.my_team != Team::None {
-            let c = v.my_team.color();
-            ui.rect(16.0 * s, by + 18.0 * s, 24.0 * s, 24.0 * s, [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7, 1.0]);
-            ui.rect_outline(16.0 * s, by + 18.0 * s, 24.0 * s, 24.0 * s, 2.0 * s, [0.45, 0.33, 0.2, 1.0]);
-        }
-        if v.reloading {
-            ui.text_centered(cx, cy + 40.0 * s, 14.0 * s, AMBER, "RELOADING");
-        }
-    }
 
+    }
     // ---- speedometer (bottom center) ----
-    let sc = hud.speed_color;
-    let speed_col = if sc > 0.0 { [0.4, 1.0, 0.5, 0.95] } else if sc < 0.0 { [1.0, 0.45, 0.4, 0.95] } else { AMBER };
-    ui.text_centered(cx, h - bar_h - 34.0 * s, 18.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
-    ui.text_centered(cx, h - bar_h - 14.0 * s, 8.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.7], "UPS");
+    if !hide("speedometer") {
+        let sc = hud.speed_color;
+        let speed_col = if sc > 0.0 { [0.4, 1.0, 0.5, 0.95] } else if sc < 0.0 { [1.0, 0.45, 0.4, 0.95] } else { AMBER };
+        ui.text_centered(cx, h - bar_h - 34.0 * s, 18.0 * s, speed_col, &format!("{:.0}", v.speed_ups));
+        ui.text_centered(cx, h - bar_h - 14.0 * s, 8.0 * s, [AMBER[0], AMBER[1], AMBER[2], 0.7], "UPS");
 
+    }
     // ---- top center: timer and team scores ----
     let mins = (v.time_left.max(0.0) / 60.0) as u32;
     let secs = v.time_left.max(0.0) as u32 % 60;
     let clock = format!("{mins}:{secs:02}");
-    ui.text_centered(cx, 15.0 * s, 18.0 * s, AMBER, &clock);
+    if !hide("timer") {
+        ui.text_centered(cx, 15.0 * s, 18.0 * s, AMBER, &clock);
+    }
     if v.mode.is_team() {
         let (left, right, sub) = match v.mode {
             GameMode::Rounds => (
@@ -395,7 +407,7 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
     let fs = 11.0 * s;
     let mut y = 30.0 * s;
     let tan = [0.85, 0.72, 0.5];
-    for e in &hud.feed {
+    for e in hud.feed.iter().filter(|_| !hide("feed")) {
         let fade = (6.0 - e.age).clamp(0.0, 1.0);
         let mut x = 10.0 * s;
         if e.info.is_none() && (e.killer_id == v.my_id || e.victim_id == v.my_id) {

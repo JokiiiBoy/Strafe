@@ -16,12 +16,27 @@ pub enum ClientMsg {
     Chat { text: String, team: bool },
     /// The most recent commands (redundant copies survive packet loss).
     Input { cmds: Vec<UserCmd>, ack_event: u32, client_time: f64, rtt_ms: u16 },
+    /// Ask for one chunk of a mod content file (index into the Welcome's list).
+    Download { index: u16, chunk: u32 },
     Disconnect,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
-    Welcome { id: u8, tick_rate: u32, map: String, cfg: MoveConfig, server_name: String, mode: GameMode },
+    Welcome {
+        id: u8,
+        tick_rate: u32,
+        map: String,
+        cfg: MoveConfig,
+        server_name: String,
+        mode: GameMode,
+        /// Mods' combined weapons.cfg ("" = vanilla weapons).
+        weapons: String,
+        /// Mod content to download (textures, sounds, models).
+        content: Vec<ContentInfo>,
+    },
+    /// A piece of a mod content file.
+    Chunk { index: u16, chunk: u32, data: Vec<u8> },
     Reject { reason: String },
     Snapshot(Box<Snapshot>),
     Info(ServerInfo),
@@ -42,6 +57,17 @@ pub struct ServerInfo {
     pub bots: u8,
     pub max_players: u8,
     pub password: bool,
+    /// Mods the server runs (empty = vanilla).
+    pub mods: Vec<String>,
+}
+
+/// A mod content file players download when joining.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentInfo {
+    /// Path inside the content, like `textures/rust.png`.
+    pub name: String,
+    pub size: u32,
+    pub hash: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

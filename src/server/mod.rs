@@ -5,6 +5,7 @@
 
 pub mod bots;
 pub mod config;
+pub mod mods;
 pub mod plugins;
 
 use crate::shared::ballistics::trace_bullet;
@@ -17,6 +18,7 @@ use crate::shared::protocol::{
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::projectile::{advance, translocate_destination, Detonation, ProjState};
 use crate::shared::protocol::{Announcement, NetProjectile};
+use mods::ModSet;
 use crate::shared::weapons::{
     spread_dirs, AltMode, Explosion, FireMode, ProjectileKind, Shot, WeaponKind, WeaponState, HAMMER_DAMAGE, HAMMER_PUSH, SHOCK_COMBO,
 };
@@ -79,6 +81,8 @@ struct Player {
     last_kill: u32,
     /// Kills since this player last died.
     spree: u16,
+    /// Mod content chunks this player may still request this tick.
+    download_budget: u16,
 }
 
 /// A rocket, grenade, shock ball or translocator disc in flight.
@@ -117,6 +121,8 @@ pub struct Server {
     /// Respawn countdown per map item (0 = available).
     items: Vec<f32>,
     plugins: Option<Plugins>,
+    /// Enabled mods (maps, scripts, weapons, client content).
+    pub mods: ModSet,
     /// Movement settings clients were last told about.
     sent_cfg: crate::shared::movement::MoveConfig,
     clock: f64,
@@ -151,7 +157,22 @@ fn wrap_angle(a: f32) -> f32 {
 
 impl Server {
     /// Create a server. With `bind = false` no socket is opened (for tests).
-    pub fn new(cfg: ServerConfig, bind: bool) -> anyhow::Result<Self> {
+    pub fn new(mut cfg: ServerConfig, bind: bool) -> anyhow::Result<Self> {
+        let mods = ModSet::load(&cfg.mods_dir, &cfg.mods)?;
+        if !mods.is_empty() {
+            log::info!("mods: {}", mods.loaded.join(", "));
+        }
+        // This thread (the server's) uses the mods' weapons.
+        crate::shared::weapons::set_weapon_table(Some(&mods.weapons))?;
+        if let Some(name) = cfg.map_name.clone() {
+            cfg.map_source = match mods.map(&name) {
+                Some(src) => src.to_string(),
+                None => crate::shared::map::map_source(&name)?,
+            };
+        }
+        for m in &cfg.rotation {
+            anyhow::ensure!(mods.map(m).is_some() || crate::shared::map::map_source(m).is_ok(), "rotation: unknown map `{m}`");
+        }
         let map = Map::parse(&cfg.map_source)?;
         let socket = if bind { Some(NetSocket::bind(("0.0.0.0", cfg.port), PROTOCOL_ID)?) } else { None };
         let mut server = Self {
@@ -176,6 +197,7 @@ impl Server {
             sent_cfg: crate::shared::movement::MoveConfig::default(),
             clock: 0.0,
             second: 0.0,
+            mods,
         };
         server.items = vec![0.0; server.map.items.len()];
         server.sent_cfg = server.cfg.move_cfg;
@@ -241,12 +263,18 @@ impl Server {
 
     fn load_plugins(&mut self) {
         self.plugins = None;
-        if self.cfg.plugins.is_empty() {
+        if self.cfg.plugins.is_empty() && self.mods.script_dirs.is_empty() {
             return;
         }
         match Plugins::new() {
             Ok(mut p) => {
-                p.load_dir(&self.cfg.plugins);
+                if !self.cfg.plugins.is_empty() {
+                    p.load_dir(&self.cfg.plugins);
+                }
+                // Mod scripts (game modes) use the plugin API too.
+                for dir in &self.mods.script_dirs {
+                    p.load_dir(dir);
+                }
                 if !p.loaded.is_empty() {
                     log::info!("plugins: {}", p.loaded.join(", "));
                 }
@@ -537,6 +565,7 @@ impl Server {
             multi: 0,
             last_kill: 0,
             spree: 0,
+            download_budget: 0,
         });
         let i = self.players.len() - 1;
         if self.cfg.mode == GameMode::Rounds && matches!(self.round.phase, RoundPhase::Live | RoundPhase::Ended) {
@@ -615,6 +644,10 @@ impl Server {
     /// Run in real time until `stop` is set or the `quit` command is given.
     /// Lines from `console` are executed as admin commands.
     pub fn run(mut self, stop: Arc<AtomicBool>, console: Option<Receiver<String>>) {
+        // The weapon table is per thread: this may be a fresh thread (hosting).
+        if let Err(e) = crate::shared::weapons::set_weapon_table(Some(&self.mods.weapons)) {
+            log::error!("weapons.cfg: {e}");
+        }
         let dt = Duration::from_secs_f64(1.0 / TICK_RATE as f64);
         let mut next = Instant::now();
         while !stop.load(Ordering::Relaxed) && !self.quit {
@@ -639,6 +672,9 @@ impl Server {
 
     pub fn tick(&mut self) {
         self.tick += 1;
+        for p in &mut self.players {
+            p.download_budget = 32; // chunks per tick: 32 KB * 64 = 2 MB/s
+        }
         self.receive();
 
         for i in 0..self.players.len() {
@@ -860,7 +896,7 @@ impl Server {
         });
         // Next map in the rotation, if there is one.
         if let Some(next) = self.next_rotation_map() {
-            match crate::shared::map::map_source(&next).and_then(|s| self.load_map(&s)) {
+            match self.lookup_map(&next).and_then(|s| self.load_map(&s)) {
                 Ok(()) => {
                     log::info!("next map: {}", self.map.name);
                     return;
@@ -877,7 +913,7 @@ impl Server {
         if list.is_empty() {
             return None;
         }
-        let here = list.iter().position(|m| crate::shared::map::map_source(m).is_ok_and(|s| s == self.cfg.map_source));
+        let here = list.iter().position(|m| self.lookup_map(m).is_ok_and(|s| s == self.cfg.map_source));
         Some(list[here.map_or(0, |i| (i + 1) % list.len())].clone())
     }
 
@@ -1042,7 +1078,7 @@ impl Server {
                 None => "usage: mode <ffa|tdm|rounds>".into(),
             },
             "map" => {
-                match crate::shared::map::map_source(arg).and_then(|s| self.load_map(&s)) {
+                match self.lookup_map(arg).and_then(|s| self.load_map(&s)) {
                     Ok(()) => format!("map: {}", self.map.name),
                     Err(e) => format!("map failed: {e}"),
                 }
@@ -1098,6 +1134,15 @@ impl Server {
             bots: (self.players.len() - self.humans()) as u8,
             max_players: self.cfg.max_players as u8,
             password: !self.cfg.password.is_empty(),
+            mods: self.mods.loaded.clone(),
+        }
+    }
+
+    /// Map source by name: mod maps first, then built-in maps and files.
+    pub fn lookup_map(&self, name: &str) -> anyhow::Result<String> {
+        match self.mods.map(name) {
+            Some(src) => Ok(src.to_string()),
+            None => crate::shared::map::map_source(name),
         }
     }
 
@@ -1153,6 +1198,8 @@ impl Server {
                         cfg: self.cfg.move_cfg,
                         server_name: self.cfg.name.clone(),
                         mode: self.cfg.mode,
+                        weapons: self.mods.weapons.clone(),
+                        content: self.mods.manifest(),
                     };
                     let _ = socket.send(addr, &welcome);
                 }
@@ -1203,6 +1250,17 @@ impl Server {
                 ClientMsg::ChangeTeam { team } => {
                     if let Some(i) = idx {
                         self.change_team(i, team);
+                    }
+                }
+                ClientMsg::Download { index, chunk } => {
+                    // Only players who joined, and only so fast (2 MB/s each).
+                    let Some(i) = idx else { continue };
+                    if self.players[i].download_budget == 0 {
+                        continue;
+                    }
+                    self.players[i].download_budget -= 1;
+                    if let Some(data) = self.mods.chunk(index, chunk) {
+                        let _ = socket.send(addr, &ServerMsg::Chunk { index, chunk, data: data.to_vec() });
                     }
                 }
                 ClientMsg::Disconnect => {

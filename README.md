@@ -66,6 +66,8 @@ The dedicated server has an **admin console**. Type into the terminal:
 | `plugins` / `plugins reload` | list or reload Lua plugins |
 | `quit` | |
 
+**Mods.** Servers can run mods with new maps, game modes, weapons, textures, sounds and weapon models (`mods example` in `server.cfg`, `--mods example`, or *Mods* under *Host game*). Players download them automatically when they join. See [Modding](#modding).
+
 **Plugins.** Drop Lua scripts into `plugins/` to add chat commands, game modes and announcements. Two come enabled (`welcome.lua` with `!help !stats !time !top`, and bonus points for ending a killing spree); `plugins/examples/` has low gravity, instagib and vampire mods to copy in. Plugins run sandboxed (no file or OS access). The whole API is in [`plugins/README.md`](plugins/README.md):
 
 ```lua
@@ -250,6 +252,16 @@ A kill is worth 100 points, plus a bonus for every trick (tricks stack):
 
 Winning a round gives the whole team +50.
 
+## Modding
+
+STRAFE is built to be modded. Full guide: [`MODDING.md`](MODDING.md).
+
+- **Server mods** (`mods/<name>/`): maps, Lua game modes, a `weapons.cfg` that redefines any of the ten weapon slots (damage, fire modes, projectiles, pellets, zoom, looks), and replacement textures (PNG), sounds (WAV) and weapon models (OBJ). Joining players download everything automatically (cached, up to 32 MB per server). Servers running mods are tagged `[MODS]` in the browser.
+- **HUD mods** (`~/.config/strafe/hud/*.lua`): hide parts of the HUD and draw your own. They only see your own player, so they work everywhere, official servers included.
+- Everything Lua runs sandboxed, and runaway scripts are stopped.
+
+[`mods/example`](mods/example) has a Gun Game mode, a Pulse Rifle, a Cluster Launcher, a custom railgun model and a small map (`--mods example --map pit`). [`hud-examples/minimal.lua`](hud-examples/minimal.lua) is a minimal HUD.
+
 ## Netcode
 
 - **Server-authoritative** at a 64 tick rate. The client sends inputs (redundantly, to survive packet loss), never positions.
@@ -313,6 +325,7 @@ src/
 │   ├── mod.rs         simulation, game modes, lag-compensated hits, scoring, admin console
 │   ├── config.rs      server.cfg settings
 │   ├── plugins.rs     Lua plugin runtime and API
+│   ├── mods.rs        mod folders: maps, scripts, weapons.cfg, downloadable content
 │   ├── bots.rs        bot AI
 │   └── tests.rs
 └── client/
@@ -324,6 +337,8 @@ src/
     ├── visuals.rs     animation rig, player models, first-person arms and gun, effects
     ├── textures.rs    procedural pixel-art textures
     ├── hud.rs         crosshair, scope, kill feed, team scores, scoreboard
+    ├── hudmods.rs     client-side Lua HUD mods
+    ├── content.rs     mod content download, cache and PNG/WAV/OBJ decoding
     └── sounds.rs      synthesizer: filters, FM, reverb, sound banks
 deploy/                server.cfg, systemd service, install script, Dockerfile
 ```

@@ -22,6 +22,8 @@ pub struct Settings {
     pub host_password: String,
     /// Built-in map name, or "rotation" for all of them in turn.
     pub host_map: String,
+    /// Mods to host with: "none", a folder in mods/, or "all".
+    pub host_mods: String,
     /// Old-school filter: low resolution, limited palette, dithering.
     pub retro: bool,
     /// Size of one "pixel" in screen pixels when the filter is on.
@@ -44,6 +46,7 @@ impl Default for Settings {
             host_skill: 0.4,
             host_password: String::new(),
             host_map: "arena".into(),
+            host_mods: "none".into(),
             retro: true,
             pixel_size: 3,
         }
@@ -88,6 +91,7 @@ impl Settings {
                 "host_skill" => s.host_skill = v.parse().unwrap_or(s.host_skill),
                 "host_password" => s.host_password = v.to_string(),
                 "host_map" => s.host_map = v.to_string(),
+                "host_mods" => s.host_mods = v.to_string(),
                 "retro" => s.retro = v != "0" && v != "false",
                 "pixel_size" => s.pixel_size = v.parse::<u32>().unwrap_or(s.pixel_size).clamp(1, 6),
                 _ => {}
@@ -102,7 +106,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nretro={}\npixel_size={}\n",
+            "name={}\nsensitivity={}\nfov={}\nvolume={}\nmusic={}\nshake={}\nrecent={}\nhost_name={}\nhost_mode={}\nhost_bots={}\nhost_skill={}\nhost_password={}\nhost_map={}\nhost_mods={}\nretro={}\npixel_size={}\n",
             self.name,
             self.sensitivity,
             self.fov,
@@ -116,6 +120,7 @@ impl Settings {
             self.host_skill,
             self.host_password,
             self.host_map,
+            self.host_mods,
             self.retro as u8,
             self.pixel_size
         );

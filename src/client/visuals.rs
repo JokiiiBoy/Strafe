@@ -4,7 +4,8 @@
 use super::models::{self, body, bone_rotation, two_bone_ik, Outfit, WeaponModel};
 use crate::shared::map::Map;
 use crate::shared::player::hitboxes;
-use crate::shared::weapons::{ProjectileKind, WeaponKind};
+use super::content::ModContent;
+use crate::shared::weapons::{Beam, ProjectileKind, WeaponKind};
 use rust_engine::collision::CollisionWorld;
 use rust_engine::prelude::*;
 use std::collections::HashMap;
@@ -104,16 +105,47 @@ struct WeaponHandles {
     model: WeaponModel,
 }
 
-fn weapon_handles(ctx: &mut Context) -> HashMap<WeaponKind, WeaponHandles> {
+fn weapon_handles(ctx: &mut Context, content: Option<&ModContent>) -> HashMap<WeaponKind, WeaponHandles> {
     WeaponKind::ALL
         .into_iter()
         .map(|w| {
-            let model = models::weapon(w);
+            let model = weapon_model(w, content);
             let body = ctx.renderer.add_mesh(&model.body);
             let mag = model.mag.as_ref().map(|m| ctx.renderer.add_mesh(m));
             (w, WeaponHandles { body, mag, model })
         })
         .collect()
+}
+
+/// The model for a weapon slot: a mod's model file (`model = ...` in
+/// weapons.cfg, or `models/<weapon>.obj`), else the built-in model of the
+/// weapon it looks like.
+fn weapon_model(w: WeaponKind, content: Option<&ModContent>) -> WeaponModel {
+    let def = w.def();
+    let muzzle = def.muzzle.map(Vec3::from);
+    if let Some(c) = content {
+        let path = def.model_file.map(String::from).unwrap_or_else(|| format!("models/{}.obj", format!("{w:?}").to_ascii_lowercase()));
+        if let Some(mut body) = c.model(&path) {
+            // Model colors are sRGB (what an image editor shows), like the built-in models.
+            for v in &mut body.vertices {
+                let c = srgb(v.color[0], v.color[1], v.color[2]);
+                v.color = [c.x, c.y, c.z, v.color[3]];
+            }
+            return WeaponModel {
+                body,
+                mag: None,
+                mag_pos: Vec3::ZERO,
+                muzzle: muzzle.unwrap_or(Vec3::new(0.0, 0.05, -0.6)),
+                support: Some(Vec3::new(0.0, -0.02, -0.3)),
+                eject: Vec3::ZERO,
+            };
+        }
+    }
+    let mut m = models::weapon(w.look());
+    if let Some(mz) = muzzle {
+        m.muzzle = mz;
+    }
+    m
 }
 
 /// Materials for characters and guns: vertex colors times a grime layer.
@@ -179,7 +211,7 @@ fn bone(pos: Vec3, rot: Quat) -> Bone {
 /// Model-space weapon transform for a pose (origin at the grip).
 fn weapon_bone(pose: &PlayerPose, m: &PlayerModel, torso: Bone) -> Bone {
     let shoulder_mid = torso.pos + torso.rot * Vec3::new(0.0, body::SHOULDER_Y - 0.06, 0.0);
-    let reach = match pose.weapon {
+    let reach = match pose.weapon.look() {
         WeaponKind::Hammer => -0.3,
         WeaponKind::Translocator => -0.38,
         _ => -0.2,
@@ -242,7 +274,7 @@ fn rig(pose: &PlayerPose, m: &PlayerModel, gun: &WeaponModel, dead: f32) -> [Bon
     let to_model = |p: Vec3| gun_b.pos + gun_b.rot * p;
     let grip = to_model(Vec3::new(0.0, -0.04, 0.0));
     let mag_world = to_model(gun.mag_pos);
-    let support = match (gun.support, pose.reloading && pose.weapon != WeaponKind::Hammer) {
+    let support = match (gun.support, pose.reloading && pose.weapon.look() != WeaponKind::Hammer) {
         (_, true) => {
             // Left hand goes to the magazine and down, as if swapping it.
             let t = (m.reload_t * std::f32::consts::PI * 2.0).sin().max(0.0);
@@ -319,7 +351,7 @@ pub struct VmAnim {
 
 /// Where the gun's grip sits in camera space when idle.
 fn vm_base(w: WeaponKind) -> Vec3 {
-    match w {
+    match w.look() {
         WeaponKind::Hammer => Vec3::new(0.17, -0.22, -0.38),
         WeaponKind::Machinegun => Vec3::new(0.16, -0.21, -0.42),
         WeaponKind::Shotgun => Vec3::new(0.15, -0.2, -0.4),
@@ -377,12 +409,14 @@ pub struct Visuals {
     rng: u32,
     projectiles: HashMap<u16, (Entity, ProjectileKind)>,
     displays: HashMap<u32, (Entity, Option<Entity>)>,
+    /// Built-in textures a mod replaced (restored when leaving the server).
+    overridden: Vec<String>,
 }
 
 impl Visuals {
     pub fn new(ctx: &mut Context) -> Self {
         let meshes = Meshes { cube: ctx.renderer.add_mesh(&Mesh::cube()), sphere: ctx.renderer.add_mesh(&Mesh::sphere(16, 10)) };
-        let weapons = weapon_handles(ctx);
+        let weapons = weapon_handles(ctx, None);
         let mut textures = HashMap::new();
         for name in super::textures::NAMES {
             let px = super::textures::texture(name);
@@ -430,6 +464,7 @@ impl Visuals {
             rng: 0x2545_F491,
             projectiles: HashMap::new(),
             displays: HashMap::new(),
+            overridden: Vec::new(),
         }
     }
 
@@ -644,7 +679,7 @@ impl Visuals {
         if let Some(m) = self.players.get_mut(&id) {
             m.kick = 1.0;
         }
-        if matches!(pose.weapon, WeaponKind::Machinegun | WeaponKind::Shotgun) {
+        if matches!(pose.weapon.look(), WeaponKind::Machinegun | WeaponKind::Shotgun) {
             if let Some((pos, rot)) = self.remote_gun(id, pose) {
                 let w = &self.weapons[&pose.weapon].model;
                 let at = pos + rot * w.eject;
@@ -861,7 +896,7 @@ impl Visuals {
 
     /// Shell ejected by the local player's gun.
     pub fn local_shell(&mut self, ctx: &mut Context, eye: Vec3, cam: Quat, weapon: WeaponKind) {
-        if !matches!(weapon, WeaponKind::Machinegun | WeaponKind::Shotgun) {
+        if !matches!(weapon.look(), WeaponKind::Machinegun | WeaponKind::Shotgun) {
             return;
         }
         let (gpos, grot) = Self::vm_gun(weapon, &VmAnim::default());
@@ -994,6 +1029,35 @@ impl Visuals {
                 }
             }
         }
+    }
+
+    /// Use a server's mod content (or `None` for vanilla): textures, and
+    /// weapon models for the current weapon table. Reload the map afterwards
+    /// so new texture names resolve.
+    pub fn apply_content(&mut self, ctx: &mut Context, content: Option<&ModContent>) {
+        // Back to the built-in images first.
+        for name in std::mem::take(&mut self.overridden) {
+            if let Some(&h) = self.textures.get(&name) {
+                let px = super::textures::texture(&name);
+                let size = super::textures::SIZE as u32;
+                ctx.renderer.replace_texture(h, &px, size, size);
+            }
+        }
+        if let Some(c) = content {
+            for (name, rgba, w, h) in c.textures() {
+                if let Some(&handle) = self.textures.get(&name) {
+                    ctx.renderer.replace_texture(handle, &rgba, w, h);
+                    if super::textures::NAMES.contains(&name.as_str()) {
+                        self.overridden.push(name);
+                    }
+                } else if let Some(handle) = ctx.renderer.add_texture(&rgba, w, h) {
+                    self.textures.insert(name, handle);
+                } else {
+                    log::warn!("no room for mod texture {name}");
+                }
+            }
+        }
+        self.weapons = weapon_handles(ctx, content);
     }
 
     /// Map pickups: floating spinning weapons, health crates, mega health orb.
@@ -1129,13 +1193,13 @@ impl Visuals {
     }
 
     /// Weapon beams: thick fading shock beam, or jagged lightning.
-    pub fn beam(&mut self, ctx: &mut Context, from: Vec3, to: Vec3, weapon: WeaponKind) {
+    pub fn beam(&mut self, ctx: &mut Context, from: Vec3, to: Vec3, style: Beam) {
         let d = to - from;
         let len = d.length();
         if len < 0.2 {
             return;
         }
-        if weapon == WeaponKind::Lightning {
+        if style == Beam::Lightning {
             let mat = Material { base_color: Vec4::new(0.7, 0.9, 1.0, 1.0), ..Default::default() }.unlit();
             let segments = ((len / 1.5) as usize).clamp(3, 16);
             let side = d.cross(Vec3::Y).normalize_or(Vec3::X);
@@ -1155,7 +1219,7 @@ impl Visuals {
             }
             return;
         }
-        if weapon == WeaponKind::Railgun {
+        if style == Beam::Rail {
             self.rail(ctx, from, to);
             return;
         }
@@ -1288,7 +1352,7 @@ impl Visuals {
     /// Star-shaped muzzle flash facing along `dir`, with a light; colored
     /// and sized per weapon.
     pub fn muzzle_flash(&mut self, ctx: &mut Context, at: Vec3, dir: Vec3, weapon: WeaponKind) {
-        let (color, size) = match weapon {
+        let (color, size) = match weapon.look() {
             WeaponKind::Shotgun => (Vec3::new(1.0, 0.8, 0.4), 1.8),
             WeaponKind::Flak => (Vec3::new(1.0, 0.55, 0.2), 1.6),
             WeaponKind::Rocket => (Vec3::new(1.0, 0.6, 0.3), 1.4),

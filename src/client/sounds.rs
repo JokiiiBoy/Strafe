@@ -179,6 +179,9 @@ pub struct Bank {
 }
 
 impl Bank {
+    fn single(sound: Sound) -> Self {
+        Self { sounds: vec![sound], next: Cell::new(0) }
+    }
     fn new(count: u32, mut make: impl FnMut(u32, f32) -> Sound) -> Self {
         // Variation k: its own noise seed and a slight pitch offset.
         let pitch = [1.0, 0.96, 1.04, 0.93, 1.07];
@@ -364,6 +367,10 @@ pub struct Sounds {
     /// Killing spree stinger.
     pub spree: Sound,
     pub first_blood: Sound,
+    /// Fire sounds from mods, per weapon slot.
+    pub custom_fire: std::collections::HashMap<WeaponKind, Sound>,
+    /// A mod replaced something (rebuild to go back to vanilla).
+    pub modded: bool,
 }
 
 impl Sounds {
@@ -696,6 +703,8 @@ impl Sounds {
                     drive(low + swell * 0.7, 1.6)
                 }
             }),
+            custom_fire: std::collections::HashMap::new(),
+            modded: false,
             first_blood: synth_room(1.2, 227, 1.2, 0.4, {
                 let mut fm = Fm::default();
                 move |t, _| fm.run(110.0 * (1.0 - t * 0.2), 3.5, 4.0 * decay(t, 3.0)) * ad(t, 0.005, 3.0)
@@ -703,9 +712,81 @@ impl Sounds {
         }
     }
 
+    /// Names mods can use to replace sounds (`sounds/<name>.wav`); weapon
+    /// names (`railgun`, `machinegun`...) replace that weapon's fire sound.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const NAMES: &'static [&'static str] = &[
+        "music", "wind", "lava", "torch", "heartbeat", "explosion", "combo", "jumppad", "teleport", "hit", "headshot", "kill",
+        "pickup_weapon", "pickup_health", "pickup_mega", "pickup_armor", "step", "land", "jump", "hurt", "spree", "first_blood",
+        "hammer_charge", "dry", "scope", "flak_shell", "rocket_fan", "shock_ball",
+    ];
+
+    /// Replace a sound by name. Returns false for an unknown name.
+    pub fn set_named(&mut self, name: &str, s: Sound) -> bool {
+        if let Some(w) = WeaponKind::parse(name) {
+            self.custom_fire.insert(w, s);
+            return true;
+        }
+        match name {
+            "music" => self.music = s,
+            "wind" => self.wind = s,
+            "lava" => self.lava = s,
+            "torch" => self.torch = s,
+            "heartbeat" => self.heartbeat = s,
+            "explosion" => self.explosion = Bank::single(s),
+            "combo" => self.combo = s,
+            "jumppad" => self.jumppad = s,
+            "teleport" => self.teleport = s,
+            "hit" => self.hit = s,
+            "headshot" => self.headshot = s,
+            "kill" => self.kill = s,
+            "pickup_weapon" => self.pickup_weapon = s,
+            "pickup_health" => self.pickup_health = s,
+            "pickup_mega" => self.pickup_mega = s,
+            "pickup_armor" => self.pickup_armor = s,
+            "step" => self.step = Bank::single(s),
+            "land" => self.land = s,
+            "jump" => self.jump = s,
+            "hurt" => self.hurt = Bank::single(s),
+            "spree" => self.spree = s,
+            "first_blood" => self.first_blood = s,
+            "hammer_charge" => self.hammer_charge = s,
+            "dry" => self.dry = s,
+            "scope" => self.scope = s,
+            "flak_shell" => self.flak_shell = s,
+            "rocket_fan" => self.rocket_fan = s,
+            "shock_ball" => self.shock_ball = s,
+            _ => return false,
+        }
+        self.modded = true;
+        true
+    }
+
+    /// Apply a server's mod sounds. Returns true if anything changed.
+    pub fn apply_content(&mut self, content: &super::content::ModContent) -> bool {
+        let mut changed = false;
+        for (name, s) in content.sounds() {
+            // Unknown names may still be used by weapons.cfg `sound = sounds/<name>.wav`.
+            changed |= self.set_named(&name, s);
+        }
+        for w in WeaponKind::ALL {
+            if let Some(s) = w.def().sound_file.and_then(|p| content.sound(p)) {
+                self.custom_fire.insert(w, s);
+                changed = true;
+            }
+        }
+        self.modded |= changed;
+        changed
+    }
+
     /// The sound of `w` firing (primary or right-click).
     pub fn fire(&self, w: WeaponKind, alt: bool) -> &Sound {
-        match (w, alt) {
+        if !alt {
+            if let Some(s) = self.custom_fire.get(&w) {
+                return s;
+            }
+        }
+        match (w.look(), alt) {
             (WeaponKind::Hammer, _) => self.hammer.get(),
             (WeaponKind::Machinegun, _) => self.machinegun.get(),
             (WeaponKind::Shotgun, _) => self.shotgun.get(),
@@ -798,5 +879,17 @@ mod tests {
             }
             std::fs::write(format!("{dir}/{name}.wav"), bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn every_documented_sound_name_can_be_replaced() {
+        let mut s = Sounds::new();
+        let beep = Sound::from_samples(22050, vec![0.5; 100]);
+        for name in Sounds::NAMES {
+            assert!(s.set_named(name, beep.clone()), "{name}");
+        }
+        assert!(s.set_named("railgun", beep.clone()) && s.custom_fire.contains_key(&WeaponKind::Railgun));
+        assert!(!s.set_named("nonsense", beep));
+        assert!(s.modded);
     }
 }

@@ -80,7 +80,13 @@ pub struct Plugins {
     timers: Arc<Mutex<Vec<(f64, RegistryKey)>>>,
     pub loaded: Vec<String>,
     dir: Option<String>,
+    /// Instructions run in the current call (a runaway plugin is stopped).
+    steps: Arc<std::sync::atomic::AtomicU32>,
 }
+
+/// Lua instructions one plugin call may run before it's stopped, so a buggy
+/// plugin (say, an infinite loop) can't freeze the server.
+const PLUGIN_BUDGET: u32 = 20_000_000;
 
 const PRELUDE: &str = r#"
 strafe = strafe or {}
@@ -122,6 +128,16 @@ impl Plugins {
     pub fn new() -> mlua::Result<Self> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
         let lua = Lua::new_with(libs, LuaOptions::new())?;
+        let steps = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        {
+            let s = steps.clone();
+            lua.set_hook(mlua::HookTriggers::new().every_nth_instruction(10_000), move |_, _| {
+                if s.fetch_add(10_000, std::sync::atomic::Ordering::Relaxed) > PLUGIN_BUDGET {
+                    return Err(mlua::Error::RuntimeError("plugin ran too long (infinite loop?)".into()));
+                }
+                Ok(())
+            });
+        }
         let actions: Arc<Mutex<Vec<Action>>> = Arc::default();
         let view: Arc<Mutex<View>> = Arc::default();
         let timers: Arc<Mutex<Vec<(f64, RegistryKey)>>> = Arc::default();
@@ -211,7 +227,7 @@ impl Plugins {
                 Ok(())
             })?)?;
         }
-        Ok(Self { lua, actions, view, timers, loaded: Vec::new(), dir: None })
+        Ok(Self { lua, actions, view, timers, loaded: Vec::new(), dir: None, steps })
     }
 
     /// Load every `*.lua` file in `dir` (sorted by name). Errors are logged.
@@ -222,6 +238,7 @@ impl Plugins {
         files.sort();
         for path in files {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
+            self.steps.store(0, std::sync::atomic::Ordering::Relaxed);
             match std::fs::read_to_string(&path) {
                 Ok(code) => match self.lua.load(&code).set_name(&name).exec() {
                     Ok(()) => {
@@ -238,6 +255,7 @@ impl Plugins {
     /// Load a plugin from source (for tests and embedding).
     #[allow(dead_code)]
     pub fn load_source(&mut self, name: &str, code: &str) -> mlua::Result<()> {
+        self.steps.store(0, std::sync::atomic::Ordering::Relaxed);
         self.lua.load(code).set_name(name).exec()?;
         self.loaded.push(name.to_string());
         Ok(())
@@ -261,6 +279,7 @@ impl Plugins {
         let Ok(Some(list)) = hooks.get::<_, Option<Table>>(event) else { return results };
         for f in list.sequence_values::<Function>().flatten() {
             let Ok(a) = args(&self.lua) else { continue };
+            self.steps.store(0, std::sync::atomic::Ordering::Relaxed);
             match f.call::<_, MultiValue>(a) {
                 Ok(r) => results.push(r.into_iter().next().unwrap_or(Value::Nil)),
                 Err(e) => log::warn!("plugin hook `{event}` failed: {e}"),
@@ -279,6 +298,7 @@ impl Plugins {
         };
         for key in due {
             if let Ok(f) = self.lua.registry_value::<Function>(&key) {
+                self.steps.store(0, std::sync::atomic::Ordering::Relaxed);
                 if let Err(e) = f.call::<_, ()>(()) {
                     log::warn!("plugin timer failed: {e}");
                 }
@@ -358,5 +378,15 @@ mod tests {
         p.set_view(View { time: 3.0, ..Default::default() });
         p.run_timers(3.0);
         assert!(matches!(&p.take_actions()[0], Action::Say(s) if s == "later"));
+    }
+
+    #[test]
+    fn runaway_plugins_are_stopped() {
+        let mut p = Plugins::new().unwrap();
+        assert!(p.load_source("loop.lua", "while true do end").is_err());
+        p.load_source("hook.lua", r#"strafe.on("chat", function() while true do end end)"#).unwrap();
+        let started = std::time::Instant::now();
+        let r = p.emit("chat", |_| Ok(MultiValue::new()));
+        assert!(r.is_empty() && started.elapsed().as_secs() < 5);
     }
 }

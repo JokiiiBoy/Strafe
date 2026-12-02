@@ -1,0 +1,55 @@
+# The Pit: a small square arena with a raised center and a jump pad.
+# Uses the mod's own texture (textures/pit_tiles.png).
+name The Pit
+sun -0.4 -1 -0.3
+ambient 0.42
+sunlight 0.8
+sky q_sky
+fog 0.05 0.04 0.04 0.01
+
+tex pit_tiles 2
+box -16 -1 -16   16 0 16
+tex q_stone 3
+box -17 0 -17  -16 8 17
+box  16 0 -17   17 8 17
+box -16 0 -17   16 8 -16
+box -16 0  16   16 8  17
+
+# raised center with ramps and a jump pad on top
+tex q_metal 2
+box -4 0 -4   4 1.5 4
+ramp -8 0 -2  -4 1.5 2  +x
+ramp  4 0 -2   8 1.5 2  -x
+jumppad -0.6 1.5 -0.6   0.6 1.8 0.6   0 11 0
+
+# corner pillars
+tex q_brick 2
+box -12 0 -12  -10 4 -10
+box  10 0 -12   12 4 -10
+box -12 0  10  -10 4  12
+box  10 0  10   12 4  12
+
+torch -15.6 3 0 1
+torch  15.6 3 0 6
+torch 0 3 -15.6 1
+torch 0 3  15.6 6
+light 0 3 0   0.4 1.0 0.5  10 8 0
+
+item rocket     0 1.5 3
+item shotgun  -13 0 0
+item flak      13 0 0
+item rail       0 0 -13
+item shock      0 0  13
+item lightning -11 4 -11
+item grenade   11 4 11
+item health    -6 0 -8
+item health     6 0  8
+item armor      6 0 -8
+item mega      -6 0  8
+
+spawn -13 0 -13  135
+spawn  13 0  13  -45
+spawn -13 0  13   45
+spawn  13 0 -13 -135
+spawn   0 0  -8  180
+spawn   0 0   8    0
