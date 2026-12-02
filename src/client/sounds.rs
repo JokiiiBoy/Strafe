@@ -337,6 +337,7 @@ pub struct Sounds {
     pub lightning: Bank,
     pub railgun: Sound,
     pub transloc: Sound,
+    pub transloc_recall: Sound,
     pub teleport: Sound,
     pub explosion: Bank,
     pub combo: Sound,
@@ -522,16 +523,29 @@ impl Sounds {
                 })
             },
             transloc: {
+                // Disc launch: a springy "thwip" with a little whoosh.
                 let mut osc = Osc::default();
-                synth(0.18, 47, move |t, _| osc.sine(900.0 + t * 4000.0) * ad(t, 0.005, 14.0))
+                let mut f = Svf::default();
+                synth(0.22, 47, move |t, n| {
+                    let thwip = osc.sine(500.0 + 2600.0 * (1.0 - decay(t, 18.0))) * ad(t, 0.003, 16.0);
+                    let air = f.run(n, 1800.0 + 3000.0 * t, 1.2).band * ad(t, 0.01, 12.0) * 0.5;
+                    thwip + air
+                })
+            },
+            transloc_recall: {
+                let mut osc = Osc::default();
+                synth(0.14, 49, move |t, _| osc.sine(2200.0 - t * 9000.0) * ad(t, 0.003, 20.0))
             },
             teleport: {
+                // Translocation: a fast, punchy warp (sharp attack, short tail).
                 let mut a = Fm::default();
                 let mut b = Osc::default();
-                synth_room(0.6, 53, 1.0, 0.4, move |t, n| {
-                    let up = a.run(300.0 + t * 2600.0, 1.5, 2.0) * 0.7;
-                    let shimmer = b.sine(1200.0 + t * 4000.0) * 0.3;
-                    (up + shimmer + n * 0.08) * (1.0 - t / 0.6).max(0.0)
+                let mut f = Svf::default();
+                synth_room(0.45, 53, 0.9, 0.35, move |t, n| {
+                    let warp = a.run(1800.0 * decay(t, 9.0) + 180.0, 1.5, 3.0 * decay(t, 6.0)) * ad(t, 0.002, 8.0);
+                    let zap = f.run(n, 5000.0, 1.0).high * decay(t, 40.0) * 0.6;
+                    let shimmer = b.sine(2400.0 + t * 3000.0) * ad(t, 0.01, 10.0) * 0.25;
+                    drive(warp + zap + shimmer, 1.3)
                 })
             },
             explosion: Bank::new(2, |seed, p| {

@@ -424,13 +424,31 @@ pub fn weapon(kind: WeaponKind) -> WeaponModel {
             WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.04, -0.55), support: Some(v(0.0, -0.02, -0.26)), eject: Vec3::ZERO }
         }
         WeaponKind::Translocator => {
-            let gray = srgb(0.45, 0.47, 0.5);
-            rounded(&mut m, v(0.0, 0.03, -0.06), v(0.06, 0.08, 0.24), 0.018, q(), gray); // body
-            tube(&mut m, v(0.0, 0.075, -0.13), v(0.0, 0.095, -0.13), 0.055, 0.05, srgb(0.85, 0.3, 0.2)); // loaded disc
-            tube(&mut m, v(0.0, 0.095, -0.13), v(0.0, 0.11, -0.13), 0.02, 0.0, srgb(1.0, 0.9, 0.5)); // disc light
-            tube(&mut m, v(0.03, 0.06, 0.04), v(0.03, 0.14, 0.04), 0.004, 0.003, black); // antenna
-            rounded(&mut m, v(0.0, -0.045, 0.02), v(0.036, 0.1, 0.046), 0.012, Quat::from_rotation_x(0.3), black); // grip
-            WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.06, -0.22), support: None, eject: Vec3::ZERO }
+            // A chunky disc launcher: the disc sits in a cradle on top and
+            // leaves it when thrown (the "mag" is the loaded disc).
+            let shell = srgb(0.32, 0.34, 0.38);
+            let trim = srgb(0.85, 0.55, 0.15);
+            let glow = srgb(0.45, 0.85, 1.0);
+            rounded(&mut m, v(0.0, 0.02, -0.08), v(0.075, 0.075, 0.3), 0.025, q(), shell); // main body
+            rounded(&mut m, v(0.0, 0.0, -0.22), v(0.065, 0.05, 0.08), 0.02, Quat::from_rotation_x(-0.25), darker(shell, 0.8)); // nose
+            for x in [-0.045, 0.045] {
+                rounded(&mut m, v(x, 0.065, -0.14), v(0.014, 0.03, 0.2), 0.006, q(), trim); // cradle rails
+                tube(&mut m, v(x, 0.05, -0.04), v(x, 0.05, -0.2), 0.009, 0.009, glow); // launch coils
+            }
+            rounded(&mut m, v(0.0, 0.05, -0.02), v(0.08, 0.03, 0.06), 0.01, q(), darker(shell, 0.7)); // cradle back stop
+            barrel(&mut m, 0.02, -0.235, -0.255, 0.032, glow); // emitter ring
+            barrel(&mut m, 0.02, -0.252, -0.262, 0.018, srgb(1.0, 1.0, 1.0)); // emitter core
+            rounded(&mut m, v(0.0, 0.01, 0.1), v(0.06, 0.06, 0.08), 0.02, q(), darker(shell, 0.85)); // battery
+            rounded(&mut m, v(0.036, 0.01, 0.1), v(0.006, 0.03, 0.05), 0.003, q(), glow); // charge window
+            tube(&mut m, v(-0.028, 0.04, 0.12), v(-0.04, 0.085, 0.15), 0.004, 0.003, black); // stub antenna
+            m.append(&Mesh::sphere(6, 4), Mat4::from_scale_rotation_translation(Vec3::splat(0.008), q(), v(-0.04, 0.088, 0.15)), trim); // antenna tip
+            rounded(&mut m, v(0.0, -0.05, 0.02), v(0.038, 0.11, 0.05), 0.014, Quat::from_rotation_x(0.3), black); // grip
+            tube(&mut m, v(0.0, -0.01, -0.02), v(0.0, -0.01, -0.09), 0.008, 0.008, shell); // trigger guard
+            let mut mag = trans_disc();
+            for vert in &mut mag.vertices {
+                vert.position = (Vec3::from(vert.position) * 0.6).to_array();
+            }
+            WeaponModel { body: m, mag: Some(mag), mag_pos: v(0.0, 0.085, -0.13), muzzle: v(0.0, 0.08, -0.26), support: None, eject: Vec3::ZERO }
         }
         WeaponKind::Hammer => {
             // Impact hammer: a pneumatic piston with a heavy striking plate.
@@ -459,6 +477,25 @@ pub fn weapon(kind: WeaponKind) -> WeaponModel {
             WeaponModel { body: m, mag: None, mag_pos: Vec3::ZERO, muzzle: v(0.0, 0.03, -0.58), support: Some(v(0.0, 0.1, -0.1)), eject: Vec3::ZERO }
         }
     }
+}
+
+/// The translocator disc (about 0.3 m across, centered): a dark puck with
+/// a bright rim and dome. Vertex colors are near-white where it should glow
+/// so a team-colored material tints the lights.
+pub fn trans_disc() -> Mesh {
+    let mut m = Mesh::default();
+    let body = srgb(0.22, 0.22, 0.24);
+    let light = srgb(1.0, 1.0, 1.0);
+    tube(&mut m, v(0.0, -0.02, 0.0), v(0.0, 0.02, 0.0), 0.15, 0.13, body); // puck
+    tube(&mut m, v(0.0, -0.028, 0.0), v(0.0, -0.02, 0.0), 0.12, 0.15, darker(body, 0.7)); // underside bevel
+    tube(&mut m, v(0.0, -0.008, 0.0), v(0.0, 0.008, 0.0), 0.157, 0.157, light); // glowing rim band
+    tube(&mut m, v(0.0, 0.02, 0.0), v(0.0, 0.05, 0.0), 0.06, 0.035, light); // dome
+    for k in 0..3 {
+        let a = k as f32 * std::f32::consts::TAU / 3.0;
+        let (s, c) = a.sin_cos();
+        rounded(&mut m, v(c * 0.1, 0.024, s * 0.1), v(0.06, 0.012, 0.02), 0.004, Quat::from_rotation_y(-a), darker(body, 1.6)); // fins
+    }
+    m
 }
 
 /// First-person arm: sleeve plus glove, hanging down -Y from the joint.

@@ -226,23 +226,64 @@ fn rocket_jump_launches_the_shooter() {
 
 #[test]
 fn translocator_teleports_and_telefrags() {
+    use crate::shared::player::{buttons, UserCmd};
     let mut server = duel();
-    // Throw the disc at the other player's feet...
-    let victim = server.players[1].state.mv.pos;
-    let shot = shot_at(&server, 0, victim, WeaponKind::Translocator, false);
-    server.fire(0, shot, server.tick as f32);
-    for _ in 0..TICK_RATE * 2 {
-        server.step_projectiles();
-    }
-    let disc = server.projectiles.iter().find(|p| p.s.kind == ProjectileKind::TransDisc).expect("disc").s.pos;
-    // ...move the victim onto the disc, then teleport.
+    // The thrower is a "human" sending commands; the translocator is in hand.
+    server.players[0].state.weapon.current = WeaponKind::Translocator;
+    let mut seq = 0;
+    let mut send = |server: &mut Server, b: u8, ticks: u32| {
+        for _ in 0..ticks {
+            seq += 1;
+            // Face the victim (+X) and look slightly down.
+            let cmd = UserCmd { seq, yaw: std::f32::consts::FRAC_PI_2, pitch: -0.12, buttons: b, ..Default::default() };
+            server.players[0].pending.push_back(cmd);
+            server.tick();
+        }
+    };
+    // Throw: the disc flies far (UT style) and comes to rest.
+    send(&mut server, buttons::ATTACK, 1);
+    send(&mut server, 0, TICK_RATE * 3);
+    let disc = server.players[0].state.disc.expect("disc out");
+    let thrower = server.players[0].state.mv.pos;
+    let range = Vec3::new(disc.pos.x - thrower.x, 0.0, disc.pos.z - thrower.z).length();
+    assert!(range > 12.0, "disc only went {range} m");
+    // Left click again: recall. Then throw again.
+    send(&mut server, buttons::ATTACK, 1);
+    assert!(server.players[0].state.disc.is_none(), "recalled");
+    send(&mut server, 0, 20);
+    send(&mut server, buttons::ATTACK, 1);
+    send(&mut server, 0, TICK_RATE * 3);
+    let disc = server.players[0].state.disc.expect("disc out again").pos;
+    // Move the victim onto the disc, then right click: teleport and telefrag.
     server.players[1].state.mv.pos = Vec3::new(disc.x, 0.0, disc.z);
-    server.fire(0, shot, server.tick as f32);
+    send(&mut server, buttons::ALT, 1);
     let me = server.players[0].state.mv.pos;
     assert!(Vec3::new(me.x, 0.0, me.z).distance(Vec3::new(disc.x, 0.0, disc.z)) < 0.2, "didn't teleport: {me}");
+    assert!(server.players[0].state.disc.is_none());
     assert!(!server.players[1].state.alive, "no telefrag");
     assert!(server.events.iter().any(|(_, _, e)| matches!(e, GameEvent::Kill { tricks: t, .. } if t & tricks::TELEFRAG != 0)));
-    assert!(server.projectiles.is_empty());
+}
+
+#[test]
+fn translocating_mid_air_keeps_momentum() {
+    use crate::shared::map::{Map, DEFAULT_MAP};
+    use crate::shared::player::{buttons, simulate, PlayerState, UserCmd};
+    let map = Map::parse(DEFAULT_MAP).unwrap();
+    let cfg = MoveConfig::default();
+    let mut ps = PlayerState { alive: true, mv: MoveState { pos: Vec3::new(-20.0, 0.0, 30.0), ..Default::default() }, ..Default::default() };
+    ps.weapon.current = WeaponKind::Translocator;
+    let cmd = |seq, b| UserCmd { seq, yaw: std::f32::consts::FRAC_PI_2, buttons: b, ..Default::default() };
+    simulate(1, &mut ps, &cmd(1, buttons::ATTACK), &cfg, &map, TICK_DT);
+    for s in 2..12 {
+        simulate(1, &mut ps, &cmd(s, 0), &cfg, &map, TICK_DT);
+    }
+    let flying = ps.disc.expect("disc");
+    assert!(!flying.resting);
+    // Right click while the disc is still in the air.
+    ps.mv.vel = Vec3::new(5.0, -3.0, 0.0);
+    let ev = simulate(1, &mut ps, &cmd(12, buttons::ALT), &cfg, &map, TICK_DT);
+    let (_, to) = ev.translocated.expect("teleported mid-flight");
+    assert!(to.distance(flying.pos) < 1.5 && ps.mv.vel.x > 4.0 && ps.mv.vel.y >= 0.0, "{:?}", ps.mv.vel);
 }
 
 #[test]

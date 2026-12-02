@@ -124,7 +124,8 @@ impl ProjectileKind {
             ProjectileKind::Rocket => p(26.0, 0.0, 0.0, 0.0, 8.0, 0.1),
             ProjectileKind::Grenade => p(18.0, 2.5, 20.0, 0.55, 2.5, 0.12),
             ProjectileKind::ShockBall => p(14.0, 0.0, 0.0, 0.0, 5.0, 0.25),
-            ProjectileKind::TransDisc => p(17.0, 3.0, 20.0, 0.35, f32::INFINITY, 0.15),
+            // UT-style disc: flies far and flat, skips along the floor.
+            ProjectileKind::TransDisc => p(28.0, 3.5, 16.0, 0.45, f32::INFINITY, 0.15),
             ProjectileKind::FlakChunk => p(40.0, 0.0, 8.0, 0.6, 1.1, 0.05),
             ProjectileKind::FlakShell => p(22.0, 4.0, 18.0, 0.0, 4.0, 0.12),
         }
@@ -207,8 +208,8 @@ pub enum AltMode {
     Zoom,
     /// Launch projectiles (with their own fire interval and ammo cost).
     Projectiles { kind: ProjectileKind, count: u8, spread: f32, fan: bool, interval: f32, ammo: u16 },
-    /// Translocator: recall the disc.
-    Recall,
+    /// Translocator: teleport to the disc (UT style).
+    Teleport,
 }
 
 #[derive(Clone)]
@@ -409,11 +410,11 @@ pub static WEAPONS: [WeaponDef; WEAPON_COUNT] = [
     WeaponDef {
         name: "Translocator",
         short: "TRANSLOC",
-        fire_interval: 0.35,
+        fire_interval: 0.25,
         automatic: false,
-        deploy_time: 0.15,
+        deploy_time: 0.12,
         fire: FireMode::Translocate,
-        alt: AltMode::Recall,
+        alt: AltMode::Teleport,
         ..BASE
     },
 ];
@@ -542,7 +543,7 @@ pub struct Shot {
     pub origin: Vec3,
     pub dir: Vec3,
     pub scoped: bool,
-    /// Right-click fire (shock ball, rocket fan, flak shell, recall).
+    /// Right-click fire (shock ball, rocket fan, flak shell, translocate).
     pub alt: bool,
     /// Hammer charge, 0..1 (1 for everything else).
     pub power: f32,
@@ -671,7 +672,7 @@ pub fn step_weapon(
                 ev.shot = Some(Shot { alt: true, seed, ..Shot::new(ws.current, eye, view_dir(yaw, pitch)) });
             }
         }
-        AltMode::Recall => {
+        AltMode::Teleport => {
             if input.alt && !ws.alt_held {
                 ev.shot = Some(Shot { alt: true, seed, ..Shot::new(ws.current, eye, view_dir(yaw, pitch)) });
             }
@@ -820,7 +821,7 @@ pub fn parse_weapon_table(text: &str) -> anyhow::Result<[WeaponDef; WEAPON_COUNT
                 d.alt = match words.first().map(|s| s.to_ascii_lowercase()).as_deref() {
                     Some("none") => AltMode::None,
                     Some("zoom") => AltMode::Zoom,
-                    Some("recall") => AltMode::Recall,
+                    Some("teleport") | Some("recall") => AltMode::Teleport,
                     Some("projectile") => AltMode::Projectiles {
                         kind: proj(words.get(1))?,
                         count: words.get(2).map_or(Ok(1.0), |s| num(s))?.clamp(1.0, 10.0) as u8,
@@ -829,7 +830,7 @@ pub fn parse_weapon_table(text: &str) -> anyhow::Result<[WeaponDef; WEAPON_COUNT
                         ammo: words.get(5).map_or(Ok(1.0), |s| num(s))?.clamp(0.0, 99.0) as u16,
                         fan: words.get(6).is_some_and(|s| s.eq_ignore_ascii_case("fan")),
                     },
-                    _ => return Err(err("alt = none | zoom | recall | projectile KIND [COUNT SPREAD INTERVAL AMMO fan]")),
+                    _ => return Err(err("alt = none | zoom | teleport | projectile KIND [COUNT SPREAD INTERVAL AMMO fan]")),
                 }
             }
             "beam" => {

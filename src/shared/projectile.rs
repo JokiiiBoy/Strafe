@@ -6,7 +6,7 @@ use super::weapons::ProjectileKind;
 use rust_engine::collision::CollisionWorld;
 use rust_engine::glam::Vec3;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProjState {
     pub kind: ProjectileKind,
     pub pos: Vec3,

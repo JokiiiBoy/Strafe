@@ -2,6 +2,8 @@
 
 use super::movement::{pmove, MoveConfig, MoveEvents, MoveInput, MoveState};
 use super::map::Map;
+use super::projectile::{advance, translocate_destination, ProjState};
+use super::weapons::ProjectileKind;
 use super::weapons::{step_weapon, FireMode, WeaponEvents, WeaponInput, WeaponKind, WeaponState, HAMMER_JUMP};
 use rust_engine::collision::CollisionWorld;
 use rust_engine::glam::Vec3;
@@ -48,11 +50,15 @@ pub struct PlayerState {
     #[serde(default)]
     pub armor: i32,
     pub alive: bool,
+    /// Translocator disc, simulated with the player so throws and teleports
+    /// are predicted exactly.
+    #[serde(default)]
+    pub disc: Option<ProjState>,
 }
 
 impl Default for PlayerState {
     fn default() -> Self {
-        Self { mv: MoveState::default(), weapon: WeaponState::default(), yaw: 0.0, pitch: 0.0, health: 100, armor: 0, alive: false }
+        Self { mv: MoveState::default(), weapon: WeaponState::default(), yaw: 0.0, pitch: 0.0, health: 100, armor: 0, alive: false, disc: None }
     }
 }
 
@@ -75,6 +81,10 @@ pub struct SimEvents {
     pub pad: bool,
     /// Went through a teleporter: (from, to, new yaw).
     pub teleported: Option<(Vec3, Vec3, f32)>,
+    /// Translocator: threw the disc / pulled it back / teleported (from, to).
+    pub disc_thrown: bool,
+    pub disc_recalled: bool,
+    pub translocated: Option<(Vec3, Vec3)>,
 }
 
 /// Jump pads and teleporters. Part of the shared simulation, so they're
@@ -161,7 +171,42 @@ pub fn simulate(id: u8, ps: &mut PlayerState, cmd: &UserCmd, cfg: &MoveConfig, m
     if let Some(shot) = ev.weapon.shot.filter(|s| s.weapon.def().fire == FireMode::Melee) {
         hammer_jump(ps, shot.dir, shot.power, world);
     }
+    if let Some(shot) = ev.weapon.shot.filter(|s| s.weapon.def().fire == FireMode::Translocate) {
+        translocator(ps, &shot, world, &mut ev);
+    }
+    // The disc flies on whatever you're holding; falling off the map loses it.
+    if let Some(d) = &mut ps.disc {
+        if advance(d, world, dt, |_, _, _| None).is_some() {
+            ps.disc = None;
+        }
+    }
     ev
+}
+
+/// UT-style translocator. Left click: throw the disc (or pull it back if
+/// it's out). Right click: teleport to it, even while it's in the air,
+/// keeping your momentum.
+fn translocator(ps: &mut PlayerState, shot: &super::weapons::Shot, world: &CollisionWorld, ev: &mut SimEvents) {
+    if !shot.alt {
+        if ps.disc.take().is_some() {
+            ev.disc_recalled = true;
+        } else {
+            let mut d = ProjState::launch(ProjectileKind::TransDisc, shot.origin, shot.dir);
+            // Throwing on the move carries some of your speed.
+            d.vel += Vec3::new(ps.mv.vel.x, 0.0, ps.mv.vel.z) * 0.5;
+            ps.disc = Some(d);
+            ev.disc_thrown = true;
+        }
+        return;
+    }
+    let Some(d) = ps.disc else { return };
+    let Some(dest) = translocate_destination(world, d.pos, ps.mv.ducked) else { return };
+    let from = ps.mv.pos;
+    ps.mv.pos = dest;
+    ps.mv.vel.y = ps.mv.vel.y.max(0.0); // don't keep a long fall's speed
+    ps.mv.on_ground = false;
+    ps.disc = None;
+    ev.translocated = Some((from, dest));
 }
 
 /// Smashing the floor or a wall with the impact hammer launches you away

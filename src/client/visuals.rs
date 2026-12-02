@@ -13,6 +13,7 @@ use std::collections::HashMap;
 pub struct Meshes {
     pub cube: MeshHandle,
     pub sphere: MeshHandle,
+    pub disc: MeshHandle,
 }
 
 /// Marks entities belonging to the loaded map.
@@ -329,6 +330,8 @@ pub struct VmAnim {
     pub bob_phase: f32,
     pub bob_amount: f32,
     pub kick: f32,
+    /// Hide the detachable part (the translocator's disc while it's thrown).
+    pub hide_mag: bool,
     /// 0..1 progress through a reload (0 = not reloading).
     pub reload: f32,
     /// 1 = just switched, 0 = ready.
@@ -415,7 +418,11 @@ pub struct Visuals {
 
 impl Visuals {
     pub fn new(ctx: &mut Context) -> Self {
-        let meshes = Meshes { cube: ctx.renderer.add_mesh(&Mesh::cube()), sphere: ctx.renderer.add_mesh(&Mesh::sphere(16, 10)) };
+        let meshes = Meshes {
+            cube: ctx.renderer.add_mesh(&Mesh::cube()),
+            sphere: ctx.renderer.add_mesh(&Mesh::sphere(16, 10)),
+            disc: ctx.renderer.add_mesh(&models::trans_disc()),
+        };
         let weapons = weapon_handles(ctx, None);
         let mut textures = HashMap::new();
         for name in super::textures::NAMES {
@@ -877,7 +884,7 @@ impl Visuals {
             }
         };
         set(ctx, self.vm.gun, gpos, grot, Some(w.body), visible);
-        set(ctx, self.vm.mag, to_cam(mag_local), grot, w.mag, visible && w.mag.is_some());
+        set(ctx, self.vm.mag, to_cam(mag_local), grot, w.mag, visible && w.mag.is_some() && !a.hide_mag);
         let fwd = grot * Vec3::NEG_Z;
         for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
             let shoulder = if side > 0.0 { Vec3::new(0.26, -0.44, -0.04) } else { Vec3::new(-0.1, -0.44, -0.2) };
@@ -944,9 +951,9 @@ impl Visuals {
                     Some(PointLight { color: Vec3::new(0.7, 0.4, 1.0), intensity: 10.0, range: 7.0 }),
                 ),
                 ProjectileKind::TransDisc => (
-                    self.meshes.cube,
-                    Material::color(color[0], color[1], color[2]).with_emissive(0.6),
-                    Some(PointLight { color: Vec3::from(color), intensity: 3.0, range: 3.0 }),
+                    self.meshes.disc,
+                    Material::color(color[0] * 0.6 + 0.4, color[1] * 0.6 + 0.4, color[2] * 0.6 + 0.4).with_emissive(0.5).with_metallic(0.4),
+                    Some(PointLight { color: Vec3::from(color), intensity: 5.0, range: 4.0 }),
                 ),
                 // Lots of these fly at once: glowing, but no light of their own.
                 ProjectileKind::FlakChunk => (self.meshes.cube, Material::color(1.0, 0.62, 0.2).unlit(), None),
@@ -972,9 +979,10 @@ impl Visuals {
                     .with_rotation(Quat::from_rotation_x(time * 9.0))
                     .with_uniform_scale(0.22),
                 ProjectileKind::ShockBall => Transform::from_translation(pos).with_uniform_scale(0.42 + (time * 30.0).sin() * 0.04),
-                ProjectileKind::TransDisc => Transform::from_translation(pos)
-                    .with_rotation(Quat::from_rotation_y(time * 6.0))
-                    .with_scale(Vec3::new(0.3, 0.05, 0.3)),
+                // Spins fast in flight, slowly once it lands.
+                ProjectileKind::TransDisc => Transform::from_translation(pos + Vec3::Y * 0.03)
+                    .with_rotation(Quat::from_rotation_y(time * if vel.length() > 0.5 { 18.0 } else { 2.0 }))
+                    .with_uniform_scale(1.2),
                 ProjectileKind::FlakChunk => Transform::from_translation(pos)
                     .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, dir) * Quat::from_rotation_z(id as f32))
                     .with_scale(Vec3::new(0.05, 0.05, 0.05 + vel.length() * 0.006)),
@@ -989,6 +997,16 @@ impl Visuals {
                 if let Ok(l) = ctx.world.query_one_mut::<&mut PointLight>(entity) {
                     l.intensity = if (time * 4.0).fract() < 0.5 { 4.0 } else { 0.5 };
                 }
+            }
+            // Translocator disc: a short glowing trail in its color while flying.
+            if kind == ProjectileKind::TransDisc && vel.length() > 2.0 && self.effects.len() < 500 {
+                let glow = Material { base_color: Vec4::new(color[0] * 0.5 + 0.5, color[1] * 0.5 + 0.5, color[2] * 0.5 + 0.5, 1.0), ..Default::default() }.unlit();
+                self.spawn_effect(
+                    ctx,
+                    (Transform::from_translation(pos).with_uniform_scale(0.05), MeshRenderer::new(self.meshes.sphere, glow).without_shadows()),
+                    0.25,
+                    EffectKind::Puff { age: 0.0, life: 0.25, from: 0.06, to: 0.0, vel: Vec3::ZERO },
+                );
             }
             // Rocket and flak shell smoke trail.
             if matches!(kind, ProjectileKind::Rocket | ProjectileKind::FlakShell) && self.effects.len() < 400 && pos.distance(cam) > 2.0 {

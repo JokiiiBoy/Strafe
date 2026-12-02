@@ -18,7 +18,7 @@ use crate::shared::protocol::{
     tricks, ClientMsg, GameEvent, NetPlayer, OwnState, RoundInfo, ServerInfo, ServerMsg, Snapshot,
 };
 use crate::shared::rules::{GameMode, RoundPhase, Team};
-use crate::shared::projectile::{advance, translocate_destination, Detonation, ProjState};
+use crate::shared::projectile::{advance, Detonation, ProjState};
 use crate::shared::protocol::{Announcement, NetProjectile};
 use crate::shared::official::{Certificate, OfficialProof};
 use crate::shared::demo::{DemoPlayer, DemoRecord, DemoWriter, DEMO_VERSION};
@@ -698,7 +698,7 @@ impl Server {
                 weapon.current = want;
             }
         }
-        p.state = PlayerState { mv: MoveState { pos: spawn.pos, ..Default::default() }, weapon, yaw: spawn.yaw, pitch: 0.0, health: 100, armor: 0, alive: true };
+        p.state = PlayerState { mv: MoveState { pos: spawn.pos, ..Default::default() }, weapon, yaw: spawn.yaw, pitch: 0.0, health: 100, armor: 0, alive: true, disc: None };
         p.last_yaw = spawn.yaw;
         p.yaw_history.clear();
         p.respawn = 0.0;
@@ -1460,6 +1460,13 @@ impl Server {
         if let Some((from, to, _)) = ev.teleported {
             self.push_event(GameEvent::Teleport { player: id, from, to });
         }
+        if let Some((from, to)) = ev.translocated {
+            self.players[i].protected = 0.0;
+            self.telefrag(i, from, to);
+        }
+        if ev.disc_thrown {
+            self.push_event(GameEvent::Launch { shooter: id, weapon: WeaponKind::Translocator, alt: false });
+        }
         if let Some(shot) = ev.weapon.shot {
             self.players[i].protected = 0.0;
             self.fire(i, shot, cmd.view_tick);
@@ -1489,18 +1496,16 @@ impl Server {
 
     fn fire(&mut self, shooter: usize, shot: Shot, view_tick: f32) {
         let def = shot.weapon.def();
-        let shooter_id = self.players[shooter].id;
         if shot.alt {
             match def.alt {
                 AltMode::Projectiles { kind, count, spread, fan, .. } => self.launch(shooter, &shot, kind, count, spread, fan),
-                AltMode::Recall => self.projectiles.retain(|p| !(p.s.kind == ProjectileKind::TransDisc && p.owner == shooter_id)),
                 _ => {}
             }
             return;
         }
         match def.fire {
             FireMode::Projectiles { kind, count, spread, fan } => self.launch(shooter, &shot, kind, count, spread, fan),
-            FireMode::Translocate => self.translocate(shooter, &shot),
+            FireMode::Translocate => {} // the disc lives in the player simulation
             FireMode::Melee => self.smash(shooter, &shot, view_tick),
             FireMode::Pellets { count, spread } => self.pellets(shooter, &shot, count, spread, view_tick),
             FireMode::Hitscan => self.hitscan(shooter, shot, view_tick),
@@ -1714,22 +1719,10 @@ impl Server {
         self.projectiles.push(p);
     }
 
-    /// Translocator: teleport to the disc if it's out, otherwise throw it.
-    fn translocate(&mut self, i: usize, shot: &Shot) {
+    /// After a translocation: telefrag anyone standing where we arrived.
+    fn telefrag(&mut self, i: usize, from: Vec3, feet: Vec3) {
         let owner = self.players[i].id;
-        let Some(d) = self.projectiles.iter().position(|p| p.s.kind == ProjectileKind::TransDisc && p.owner == owner) else {
-            self.launch(i, shot, ProjectileKind::TransDisc, 1, 0.0, false);
-            return;
-        };
-        let disc = self.projectiles[d].s.pos;
-        let ducked = self.players[i].state.mv.ducked;
-        let half = crate::shared::movement::half_extents(ducked);
-        let Some(feet) = translocate_destination(&self.map.world, disc, ducked) else {
-            return; // no room: the disc stays put
-        };
-        self.projectiles.remove(d);
-        let from = self.players[i].state.mv.pos;
-        // Telefrag anyone standing where we arrive.
+        let half = self.players[i].state.mv.half_extents();
         let (lo, hi) = (feet - Vec3::new(half.x, 0.0, half.z), feet + Vec3::new(half.x, half.y * 2.0, half.z));
         let victims: Vec<usize> = (0..self.players.len())
             .filter(|&j| j != i && self.players[j].state.alive)
@@ -1740,9 +1733,6 @@ impl Server {
                 lo.cmplt(phi).all() && hi.cmpgt(plo).all()
             })
             .collect();
-        let state = &mut self.players[i].state;
-        state.mv.pos = feet;
-        state.mv.on_ground = false;
         self.push_event(GameEvent::Teleport { player: owner, from, to: feet });
         for j in victims {
             self.players[j].state.health = 0;
@@ -2103,8 +2093,17 @@ impl Server {
             .iter()
             .map(|p| NetProjectile { id: p.id, kind: p.s.kind, owner: p.owner, pos: p.s.pos, vel: if p.s.resting { Vec3::ZERO } else { p.s.vel } })
             .collect();
+        // Translocator discs live in player state; others see them as projectiles.
+        let discs: Vec<NetProjectile> = self
+            .players
+            .iter()
+            .filter(|p| p.state.alive)
+            .filter_map(|p| p.state.disc.map(|d| NetProjectile { id: 0xE000 | p.id as u16, kind: d.kind, owner: p.id, pos: d.pos, vel: if d.resting { Vec3::ZERO } else { d.vel } }))
+            .collect();
         for (r, p) in self.players.iter().enumerate() {
             let Some(addr) = p.addr else { continue };
+            let mut projectiles = projectiles.clone();
+            projectiles.extend(discs.iter().filter(|d| d.owner != p.id).cloned());
             // Enemies this player can't see go out without a position.
             let mut players = players.clone();
             if let Some(hidden) = hidden_for.get(r) {
@@ -2128,7 +2127,7 @@ impl Server {
                 round,
                 team_scores: self.team_scores,
                 frag_limit: self.cfg.frag_limit,
-                projectiles: projectiles.clone(),
+                projectiles,
                 items: items.clone(),
             };
             let _ = socket.send(addr, &ServerMsg::Snapshot(Box::new(snap)));

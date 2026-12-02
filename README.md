@@ -112,10 +112,10 @@ In team modes friendly fire is off, teammates show nametags, and teams auto-bala
 | Shift | walk (silent footsteps) |
 | Left mouse | shoot (spectating: next player) |
 | F | inspect weapon |
-| Right mouse | alt-fire: flak shell, 3-rocket spread, shock ball, railgun zoom, recall translocator disc |
+| Right mouse | alt-fire: flak shell, 3-rocket spread, shock ball, railgun zoom, translocator teleport |
 | 1 / 2 / 3 / 4 / 5 | Impact Hammer / Machinegun / Super Shotgun / Flak Cannon / Rocket Launcher |
 | 6 / 7 / 8 / 9 | Grenade Launcher / Shock Rifle / Lightning Gun / Railgun |
-| 0 or T | Translocator |
+| 0 or T | Translocator (left: throw / recall the disc, right: teleport to it) |
 | Q | last weapon |
 | Tab | scoreboard |
 | M | switch team |
@@ -199,7 +199,7 @@ Arena weapons in the spirit of Quake and UT2003. Nothing reloads: every gun hold
 | 7 | Shock Rifle | instant beam, 45 damage | slow energy ball | **shock combo**: shoot your ball with the beam for a huge 150-damage blast |
 | 8 | Lightning Gun | continuous beam, 140 damage/s | – | short range (32 m), no spread |
 | 9 | **Railgun** | piercing rail, 85 damage (headshot ×2) | zoom (2 levels) | goes **through players** and thin walls. Noscopes work |
-| 0 / T | Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
+| 0 / T | Translocator | throw the disc (click again to recall it) | **teleport to it**, even mid-flight | UT style: the disc flies far and skips along the floor, you keep your momentum, and landing on someone **telefrags** them |
 
 Explosions, shotgun blasts and the hammer knock everyone around, including you, so they double as movement tools.
 

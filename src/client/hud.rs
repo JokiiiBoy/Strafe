@@ -26,6 +26,8 @@ pub struct HudState {
     pub hitmarker: f32,
     pub hitmarker_head: bool,
     pub damage_flash: f32,
+    /// Blue-white flash after translocating (1 -> 0).
+    pub teleport_flash: f32,
     /// Where recent damage came from (attacker position, fade 1..0).
     pub damage_from: Vec<(Vec3, f32)>,
     pub popup: Option<(String, String, f32)>,
@@ -45,6 +47,7 @@ impl HudState {
         }
         self.hitmarker = (self.hitmarker - dt).max(0.0);
         self.damage_flash = (self.damage_flash - dt * 1.5).max(0.0);
+        self.teleport_flash = (self.teleport_flash - dt * 4.0).max(0.0);
         for d in &mut self.damage_from {
             d.1 -= dt * 0.7;
         }
@@ -257,6 +260,12 @@ pub fn draw(ui: &mut Ui, hud: &HudState, v: &HudView) {
         diag(ui, cx + o, cy - o, 0.707, -0.707, l, t, c);
         diag(ui, cx - o, cy + o, -0.707, 0.707, l, t, c);
         diag(ui, cx + o, cy + o, 0.707, 0.707, l, t, c);
+    }
+
+    // ---- translocation flash ----
+    if hud.teleport_flash > 0.0 {
+        let a = hud.teleport_flash * hud.teleport_flash * 0.4;
+        ui.rect(0.0, 0.0, w, h, [0.6, 0.85, 1.0, a]);
     }
 
     // ---- damage flash ----

@@ -25,7 +25,7 @@ use hudmods::{HudInfo, HudMods};
 use rust_engine::audio::Loop;
 use crate::shared::rules::{GameMode, RoundPhase, Team};
 use crate::shared::map::ItemKind;
-use crate::shared::projectile::{advance, translocate_destination, ProjState};
+use crate::shared::projectile::{advance, ProjState};
 use crate::shared::protocol::NetProjectile;
 use crate::shared::weapons::ProjectileKind;
 use crate::shared::weapons::{current_spread, recoil_offset, spread_dirs, AltMode, Beam, FireMode, WeaponKind};
@@ -165,8 +165,8 @@ pub struct ClientGame {
     fakes: Vec<(u16, ProjState)>,
     next_fake: u16,
     known_projectiles: Vec<u16>,
-    /// Predicted translocator teleports by command number.
-    teleports: HashMap<u32, Vec3>,
+    /// Brief FOV widening after a translocation (1 -> 0).
+    fov_kick: f32,
     /// Map item availability from the newest snapshot.
     items_up: Vec<bool>,
     /// Chat being typed: (text, team only).
@@ -267,7 +267,7 @@ impl ClientGame {
             fakes: Vec::new(),
             next_fake: 0,
             known_projectiles: Vec::new(),
-            teleports: HashMap::new(),
+            fov_kick: 0.0,
             items_up: Vec::new(),
             chat: None,
             roster: Vec::new(),
@@ -396,7 +396,6 @@ impl ClientGame {
         self.snapshots.clear();
         self.projectiles.clear();
         self.fakes.clear();
-        self.teleports.clear();
         self.items_up.clear();
         self.chat = None;
         self.roster.clear();
@@ -619,15 +618,9 @@ impl ClientGame {
         self.last_health = server_state.health;
 
         self.pending.retain(|c| c.seq > last_cmd);
-        self.teleports.retain(|seq, _| *seq > last_cmd);
         let mut st = server_state;
         for cmd in &self.pending {
             simulate(self.my_id, &mut st, cmd, &self.move_cfg, map, TICK_DT);
-            // Replay predicted translocator teleports at the same command.
-            if let Some(dest) = self.teleports.get(&cmd.seq) {
-                st.mv.pos = *dest;
-                st.mv.on_ground = false;
-            }
         }
         if !was_alive && st.alive {
             self.yaw = st.yaw;
@@ -1211,36 +1204,10 @@ impl ClientGame {
                     .filter_map(|r| ray_player(shot.origin, dir, r.pos, r.ducked).map(|(d, _)| d))
                     .fold(f32::INFINITY, f32::min)
             };
-            // Predict our own projectiles and translocator teleports.
+            // Predict our own projectiles (the translocator disc is in the player simulation).
             let launched = match (shot.alt, def.fire, def.alt) {
                 (true, _, AltMode::Projectiles { kind, count, spread, fan, .. }) => Some((kind, count, spread, fan)),
                 (false, FireMode::Projectiles { kind, count, spread, fan }, _) => Some((kind, count, spread, fan)),
-                (false, FireMode::Translocate, _) => {
-                    let ahead = ((self.clock - self.projectiles_at) as f32).clamp(0.0, 0.1);
-                    let disc = self
-                        .projectiles
-                        .iter()
-                        .find(|p| p.owner == self.my_id && p.kind == ProjectileKind::TransDisc)
-                        .map(|p| p.pos + p.vel * ahead);
-                    match disc {
-                        Some(disc) => {
-                            if let Some(dest) = translocate_destination(&map.world, disc, self.pred.mv.ducked) {
-                                let from = self.pred.mv.pos;
-                                self.teleports.insert(cmd.seq, dest);
-                                self.pred.mv.pos = dest;
-                                self.pred.mv.on_ground = false;
-                                self.prev_pred.mv.pos = dest;
-                                self.projectiles.retain(|p| !(p.owner == self.my_id && p.kind == ProjectileKind::TransDisc));
-                                ctx.audio.play(&self.sounds.teleport, 0.7);
-                                if let Some(v) = self.visuals.as_mut() {
-                                    v.teleport_flash(ctx, from);
-                                }
-                            }
-                            None
-                        }
-                        None => Some((ProjectileKind::TransDisc, 1, 0.0, false)),
-                    }
-                }
                 _ => None,
             };
             if let Some((kind, count, spread, fan)) = launched {
@@ -1309,6 +1276,20 @@ impl ClientGame {
         }
         if ev.pad {
             ctx.audio.play(&self.sounds.jumppad, 0.7);
+        }
+        if ev.disc_recalled {
+            ctx.audio.play(&self.sounds.transloc_recall, 0.5);
+        }
+        if let Some((from, to)) = ev.translocated {
+            // Instant: no interpolation smear, a flash and a quick FOV kick.
+            self.prev_pred.mv.pos = to;
+            self.smooth = Vec3::ZERO;
+            self.hud.teleport_flash = 1.0;
+            self.fov_kick = 1.0;
+            ctx.audio.play(&self.sounds.teleport, 0.7);
+            if let Some(v) = self.visuals.as_mut() {
+                v.teleport_flash(ctx, from);
+            }
         }
         if let Some((from, to, yaw)) = ev.teleported {
             // Face the exit and skip the interpolation smear.
@@ -1459,7 +1440,8 @@ impl ClientGame {
             view_yaw = r.yaw;
             view_pitch = r.pitch;
         }
-        let fov = self.zoom_fov().unwrap_or(self.settings.fov);
+        self.fov_kick = (self.fov_kick - dt * 5.0).max(0.0);
+        let fov = self.zoom_fov().unwrap_or(self.settings.fov + 14.0 * self.fov_kick * self.fov_kick);
         ctx.camera.position = eye;
         ctx.camera.yaw = view_yaw;
         ctx.camera.pitch = view_pitch;
@@ -1490,6 +1472,12 @@ impl ClientGame {
             .map(|p| (p.id, p.kind, p.pos + p.vel * ahead, p.vel, self.color_of(p.owner)))
             .collect();
         projectiles.extend(self.fakes.iter().map(|(id, f)| (*id, f.kind, f.pos, f.vel, my_color)));
+        // Our own disc, straight from the prediction (smoothed between ticks).
+        if let Some(d) = self.pred.disc.filter(|_| self.pred.alive) {
+            let alpha = (self.tick_acc / TICK_DT).clamp(0.0, 1.0);
+            let pos = self.prev_pred.disc.filter(|p| p.pos.distance(d.pos) < 3.0).map_or(d.pos, |p| p.pos.lerp(d.pos, alpha));
+            projectiles.push((0xE000 | self.my_id as u16, d.kind, pos, if d.resting { Vec3::ZERO } else { d.vel }, my_color));
+        }
         let time = ctx.time.elapsed();
         let items: Vec<(usize, ItemKind, Vec3, bool)> = match &self.map {
             Some(m) => m.items.iter().enumerate().map(|(k, it)| (k, it.kind, it.pos, self.items_up.get(k).copied().unwrap_or(false))).collect(),
@@ -1559,6 +1547,7 @@ impl ClientGame {
         self.anim.slash = advance(&mut self.slash_t, 0.25, 0.0);
         self.anim.bolt = advance(&mut self.bolt_t, 0.45, 0.0);
         self.anim.charge = w.charge / crate::shared::weapons::HAMMER_CHARGE;
+        self.anim.hide_mag = w.current.def().fire == FireMode::Translocate && self.pred.disc.is_some();
         self.anim.time = self.clock as f32;
         self.anim.inspect = advance(&mut self.inspect_t, 2.2, 0.0);
         let visible = self.pred.alive && w.zoom == 0;
