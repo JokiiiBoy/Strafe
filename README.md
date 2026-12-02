@@ -4,7 +4,7 @@ A fast multiplayer FPS with **Source-engine movement** (bhop, air strafing, surf
 
 Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), the open-source engine (MIT) that anyone can use for their own games. STRAFE itself is a separate, private project that pulls the engine in as a git dependency.
 
-![Old-school look](docs/retro.png)
+![A railgun shot across the arena toward the rune tower](docs/retro.png)
 
 ## Quick start (Linux)
 
@@ -130,7 +130,7 @@ STRAFE looks like a mid-90s software-rendered shooter in the spirit of Quake: da
   - Lava, and a stormy purple sky.
 - **Torches** on the walls with flickering light patterns, a pulsing rune light on the tower, and a **lava pit** that glows, and that kills you (40 damage/s).
 - **Two-layer scrolling cloud sky**, very low ambient light, no sun shadows, dark distance haze.
-- **Status bar** at the bottom with a pixel-art face that gets bloodier as you get hurt, big gold numbers, and **obituaries** in the corner ("Ziggy was perforated by Fragbot  HEADSHOT").
+- **Status bar** at the bottom with a pixel-art face that gets bloodier as you get hurt, big gold numbers, a **weapon row** showing which guns you own and how much ammo each has left, and **obituaries** in the corner ("Ziggy ate both barrels of Fragbot"). A meter under the crosshair fills while you charge the Impact Hammer.
 
 Toggle the palette and pixel filter under *Settings → Retro filter* (or the Esc menu) and pick a pixel size.
 
@@ -162,9 +162,9 @@ Everything is built procedurally from colored primitives (no asset files), using
 - **First person**: your arms in your team's outfit hold the gun. The hammer punches forward, the shotgun and railgun kick and recover, and **F** inspects your weapon.
 - **Effects**: glowing flak chunks that bounce around corners, a railgun trail that spirals and slowly dissolves, pellet tracers, a hammer shockwave, brass casings, bullet holes with sparks, star-shaped muzzle flashes with light, and blood.
 
-![First person](docs/firstperson.png)
+![First person: the Flak Cannon](docs/firstperson.png)
 
-Want a closer look? `cargo run --release -- --showcase` opens a model viewer with every outfit in every pose (arrow keys orbit and zoom, 1–7 focus a pose).
+Want a closer look? `cargo run --release -- --showcase` opens a model viewer with every outfit in every pose (arrow keys orbit and zoom, 1–7 focus a pose, 8 shows the weapon rack, 9 the pickups).
 
 ## Movement
 
@@ -179,9 +179,9 @@ Movement is a faithful port of the Quake/Source `pmove` model, using CS:GO's val
 
 ## Weapons
 
-![Weapons](docs/weapons.png)
-
 Arena weapons in the spirit of Quake and UT2003. Nothing reloads: every gun holds all its ammo, and you refill by picking it up again.
+
+![Every weapon in first person](docs/weapons.png)
 
 | Key | Weapon | Primary | Right-click | Notes |
 |---|---|---|---|---|
@@ -197,6 +197,8 @@ Arena weapons in the spirit of Quake and UT2003. Nothing reloads: every gun hold
 | 0 / T | Translocator | throw the disc / **teleport to it** | recall the disc | land on someone to **telefrag** them. Reach places nobody expects |
 
 Explosions, shotgun blasts and the hammer knock everyone around, including you, so they double as movement tools.
+
+![Weapons in action](docs/action.png)
 
 ### Pickups
 

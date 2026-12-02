@@ -1060,15 +1060,35 @@ impl Visuals {
             return;
         }
         let mat = Material { base_color: Vec4::new(0.75, 0.45, 1.0, 1.0), ..Default::default() }.unlit();
-        let t = Transform::from_translation(from + d * 0.5)
-            .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, d / len))
-            .with_scale(Vec3::new(0.07, 0.07, len));
-        self.spawn_effect(
-            ctx,
-            (t, MeshRenderer::new(self.meshes.cube, mat).without_shadows(), PointLight { color: Vec3::new(0.6, 0.35, 1.0), intensity: 6.0, range: 4.0 }),
-            0.3,
-            EffectKind::Beam { age: 0.0, life: 0.3, width: 0.07 },
-        );
+        self.thick_beam(ctx, from, to, 0.07, mat, 0.3, Some(PointLight { color: Vec3::new(0.6, 0.35, 1.0), intensity: 6.0, range: 4.0 }));
+    }
+
+    /// A fading beam built from segments that widen with distance from the
+    /// camera, so it never gets thinner than about a pixel (thin geometry
+    /// drops out entirely under the retro pixel filter).
+    #[allow(clippy::too_many_arguments)]
+    fn thick_beam(&mut self, ctx: &mut Context, from: Vec3, to: Vec3, width: f32, mat: Material, life: f32, light: Option<PointLight>) {
+        let d = to - from;
+        let len = d.length();
+        if len < 0.05 {
+            return;
+        }
+        let dir = d / len;
+        let rot = Quat::from_rotation_arc(Vec3::NEG_Z, dir);
+        let cam = ctx.camera.position;
+        let segments = ((len / 2.0).ceil() as usize).clamp(1, 64);
+        let seg_len = len / segments as f32;
+        for k in 0..segments {
+            let mid = from + dir * (seg_len * (k as f32 + 0.5));
+            let w = width.max(mid.distance(cam) * 0.006);
+            let t = Transform::from_translation(mid).with_rotation(rot).with_scale(Vec3::new(w, w, seg_len * 1.02));
+            let r = MeshRenderer::new(self.meshes.cube, mat).without_shadows();
+            let kind = EffectKind::Beam { age: 0.0, life, width: w };
+            match (k, light) {
+                (0, Some(l)) => self.spawn_effect(ctx, (t, r, l), life, kind),
+                _ => self.spawn_effect(ctx, (t, r), life, kind),
+            }
+        }
     }
 
     /// Railgun: a bright core with a slowly dissolving spiral around it.
@@ -1077,31 +1097,28 @@ impl Visuals {
         let len = d.length();
         let dir = d / len;
         let core = Material { base_color: Vec4::new(0.85, 1.0, 0.9, 1.0), ..Default::default() }.unlit();
-        let t = Transform::from_translation(from + d * 0.5)
-            .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, dir))
-            .with_scale(Vec3::new(0.035, 0.035, len));
-        self.spawn_effect(
-            ctx,
-            (t, MeshRenderer::new(self.meshes.cube, core).without_shadows(), PointLight { color: Vec3::new(0.4, 1.0, 0.5), intensity: 8.0, range: 5.0 }),
-            0.6,
-            EffectKind::Beam { age: 0.0, life: 0.6, width: 0.035 },
-        );
+        self.thick_beam(ctx, from, to, 0.035, core, 0.6, Some(PointLight { color: Vec3::new(0.4, 1.0, 0.5), intensity: 8.0, range: 5.0 }));
+        let cam = ctx.camera.position;
         let side = dir.any_orthonormal_vector();
         let up = dir.cross(side);
-        let step = 0.12;
-        let count = ((len / step) as usize).min(220);
+        let step = (len / 260.0).max(0.12);
+        let count = ((len / step) as usize).min(260);
         let spiral = Material { base_color: Vec4::new(0.3, 0.95, 0.45, 1.0), ..Default::default() }.unlit();
         let budget = 700usize.saturating_sub(self.effects.len());
         for k in 0..count.min(budget) {
             let along = k as f32 * step + 0.3;
             let a = along * 5.0;
-            let off = (side * a.cos() + up * a.sin()) * 0.09;
+            let at = from + dir * along;
+            // Far away, beads and radius grow so the spiral stays visible through the pixel filter.
+            let far = at.distance(cam);
+            let size = 0.045f32.max(far * 0.006);
+            let off = (side * a.cos() + up * a.sin()) * 0.09f32.max(far * 0.008);
             let life = 0.9 + self.rand() * 0.4;
             self.spawn_effect(
                 ctx,
-                (Transform::from_translation(from + dir * along + off).with_uniform_scale(0.04), MeshRenderer::new(self.meshes.sphere, spiral).without_shadows()),
+                (Transform::from_translation(at + off).with_uniform_scale(size), MeshRenderer::new(self.meshes.sphere, spiral).without_shadows()),
                 life,
-                EffectKind::Puff { age: 0.0, life, from: 0.045, to: 0.0, vel: off * 1.2 + Vec3::Y * 0.1 },
+                EffectKind::Puff { age: 0.0, life, from: size, to: 0.0, vel: off * 1.2 + Vec3::Y * 0.1 },
             );
         }
     }
