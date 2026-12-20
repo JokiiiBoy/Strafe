@@ -8,7 +8,7 @@ use crate::shared::rules::GameMode;
 use crate::shared::{DEFAULT_PORT, PROTOCOL_VERSION};
 use rust_engine::net::NetSocket;
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +58,30 @@ const ID_PASSWORD: u32 = 11;
 const ID_HOST_NAME: u32 = 20;
 const ID_HOST_PASSWORD: u32 = 21;
 
+/// Where to broadcast LAN queries: 255.255.255.255 and the local network's
+/// own broadcast address (e.g. 192.168.1.255). Windows sends 255.255.255.255
+/// out of a single adapter, often a VPN or virtual one, so the subnet address
+/// is what reliably reaches the other PCs.
+fn lan_broadcasts() -> Vec<Ipv4Addr> {
+    let mut v = vec![Ipv4Addr::BROADCAST];
+    if let Some(ip) = local_ipv4().filter(|ip| ip.is_private()) {
+        let [a, b, c, _] = ip.octets();
+        v.push(Ipv4Addr::new(a, b, c, 255));
+    }
+    v
+}
+
+/// This PC's address on the network with the default route. Connecting a UDP
+/// socket only picks a route; nothing is sent.
+fn local_ipv4() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
 /// Parse "host", "host:port", "1.2.3.4:27016".
 pub fn resolve(host: &str) -> Option<SocketAddr> {
     let host = host.trim();
@@ -93,8 +117,10 @@ impl Menu {
     fn refresh(&mut self, socket: &mut NetSocket, settings: &Settings) {
         let _ = socket.set_broadcast(true);
         self.servers.retain(|s| !s.lan || s.ping_ms < 1000.0);
-        let mut targets: Vec<(SocketAddr, bool)> =
-            (DEFAULT_PORT..DEFAULT_PORT + 5).map(|p| (SocketAddr::from(([255, 255, 255, 255], p)), true)).collect();
+        let mut targets: Vec<(SocketAddr, bool)> = Vec::new();
+        for ip in lan_broadcasts() {
+            targets.extend((DEFAULT_PORT..DEFAULT_PORT + 5).map(|p| (SocketAddr::from((ip, p)), true)));
+        }
         targets.push((SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)), true));
         for r in &settings.recent {
             if let Some(a) = resolve(r) {
@@ -454,4 +480,17 @@ pub fn settings_steppers(g: &mut Gui, x: f32, y: f32, w: f32, settings: &mut Set
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lan_broadcasts_include_the_subnet() {
+        let v = super::lan_broadcasts();
+        assert_eq!(v[0], std::net::Ipv4Addr::BROADCAST);
+        if let Some(ip) = super::local_ipv4().filter(|ip| ip.is_private()) {
+            let [a, b, c, _] = ip.octets();
+            assert_eq!(v[1], std::net::Ipv4Addr::new(a, b, c, 255));
+        }
+    }
 }

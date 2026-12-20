@@ -62,6 +62,12 @@ Anyone can run a server. There are two ways:
 
 **1. From the game.** Main menu → *Host game*. Your game runs the server, so it stops when you leave.
 
+**Friends can't see or join your server?** Your firewall is almost always the reason: STRAFE uses **UDP port 27015** (the LAN browser also checks 27016-27019).
+- Linux with ufw (on by default on CachyOS, Manjaro and others): `sudo ufw allow from 192.168.0.0/16 to any port 27015:27019 proto udp`
+- firewalld (Fedora): `sudo firewall-cmd --permanent --add-port=27015-27019/udp && sudo firewall-cmd --reload`
+- Windows: allow STRAFE when Windows asks the first time you host, on *Private* networks. If you clicked it away, search for *Allow an app through Windows Firewall* and tick STRAFE.
+- Over the internet: also forward UDP 27015 on your router to your PC.
+
 **2. A dedicated server.** No window, runs 24/7 on a home PC or a cheap VPS:
 
 ```bash
