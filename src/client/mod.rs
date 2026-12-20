@@ -2,6 +2,7 @@
 
 mod content;
 mod demo_view;
+mod eastereggs;
 mod hud;
 mod hudmods;
 mod menu;
@@ -153,6 +154,7 @@ pub struct ClientGame {
     last_health: i32,
     respawn_in: f32,
     jump_speed: f32,
+    speed_eggs: eastereggs::SpeedEggs,
 
     // server state
     server_time: f64,
@@ -259,6 +261,7 @@ impl ClientGame {
             last_health: 100,
             respawn_in: 0.0,
             jump_speed: 0.0,
+            speed_eggs: Default::default(),
             server_time: 0.0,
             latest_tick: 0,
             snapshots: VecDeque::new(),
@@ -965,6 +968,11 @@ impl ClientGame {
             }
         }
         let low_health = playing && self.pred.alive && self.pred.health <= 30;
+        if playing {
+            if let Some(shout) = self.speed_eggs.update(self.pred.mv.horizontal_speed() * UNITS_PER_METER, self.pred.alive) {
+                self.hud.banner = Some((shout.to_string(), 2.0));
+            }
+        }
         let wind = if playing { 0.1 } else { 0.0 };
         let volumes = [wind, lava.max(0.0) * 0.45, torch.max(0.0) * 0.3, if low_health { 0.55 } else { 0.0 }];
         for (l, v) in self.ambience.iter().zip(volumes) {
@@ -1004,7 +1012,9 @@ impl ClientGame {
             if input.key_pressed(KeyCode::Enter) || input.key_pressed(KeyCode::NumpadEnter) {
                 let (text, team) = (text.clone(), *team);
                 self.chat = None;
-                if !text.trim().is_empty() {
+                if let Some(reply) = eastereggs::cheat_reply(&text) {
+                    self.push_info(reply.to_string(), [1.0; 3]);
+                } else if !text.trim().is_empty() {
                     self.send(&ClientMsg::Chat { text, team });
                 }
             } else if input.key_pressed(KeyCode::Escape) {
@@ -2001,7 +2011,7 @@ impl Game for ClientGame {
 
     fn update(&mut self, ctx: &mut Context) {
         let dt = ctx.time.delta();
-        ctx.renderer.post = self.settings.post();
+        ctx.renderer.post = self.menu.eggs.post(self.settings.post());
         let t = ctx.time.elapsed();
         if let Some(v) = self.visuals.as_mut() {
             v.update_lights(ctx, t);
@@ -2051,6 +2061,10 @@ impl Game for ClientGame {
                 self.update_menu_camera(ctx, dt);
                 self.menu.update(dt, &mut self.socket, &self.settings);
                 let input = ctx.input.clone();
+                if !self.menu.typing() && self.menu.eggs.konami.feed(&input) {
+                    self.menu.eggs.crt = !self.menu.eggs.crt;
+                    self.menu.message = Some(if self.menu.eggs.crt { "+30 LIVES. (just kidding. enjoy the CRT.)".into() } else { "CRT unplugged.".into() });
+                }
                 let mut g = Gui::new(&mut ctx.ui, &input);
                 let action = self.menu.draw(&mut g, &mut self.settings);
                 drop(g);

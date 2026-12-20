@@ -1,5 +1,6 @@
 //! Main menu: host a game, browse/join servers, settings.
 
+use super::eastereggs::MenuEggs;
 use super::settings::Settings;
 use super::widgets::{Gui, ACCENT, DIM, TEXT};
 use crate::shared::protocol::{ClientMsg, ServerInfo};
@@ -48,6 +49,7 @@ pub struct Menu {
     nonce: u32,
     /// Nonce of our last request to the master server.
     list_nonce: u32,
+    pub eggs: MenuEggs,
 }
 
 const ID_NAME: u32 = 1;
@@ -79,6 +81,7 @@ impl Menu {
             query_timer: 0.0,
             list_nonce: 0,
             nonce: 1,
+            eggs: MenuEggs::new(),
         }
     }
 
@@ -147,6 +150,7 @@ impl Menu {
     }
 
     pub fn update(&mut self, dt: f32, socket: &mut NetSocket, settings: &Settings) {
+        self.eggs.update(dt);
         if self.screen == Screen::Join {
             self.query_timer -= dt;
             if self.query_timer <= 0.0 {
@@ -161,8 +165,15 @@ impl Menu {
         let size = g.size();
         let (w, h) = (size.x, size.y);
         g.ui.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.35]);
-        g.label(40.0 * s, 34.0 * s, 54.0, ACCENT, "STRAFE");
-        g.label(44.0 * s, 98.0 * s, 12.0, DIM, "movement shooter  -  bhop / surf / trickshots");
+        self.eggs.draw_snow(g.ui, s);
+        let title = self.eggs.season.title;
+        let title_w = rust_engine::ui::Ui::text_width(title, 54.0 * s);
+        if g.clicked && g.mouse.x >= 40.0 * s && g.mouse.x <= 40.0 * s + title_w && g.mouse.y >= 34.0 * s && g.mouse.y <= 34.0 * s + 56.0 * s {
+            self.eggs.title_clicks += 1;
+        }
+        g.label(40.0 * s, 34.0 * s, 54.0, self.eggs.title_color(ACCENT), title);
+        let tagline = self.eggs.poke_message().or(self.eggs.season.tagline).unwrap_or("movement shooter  -  bhop / surf / trickshots");
+        g.label(44.0 * s, 98.0 * s, 12.0, DIM, tagline);
         if let Some(msg) = self.message.clone() {
             let tw = rust_engine::ui::Ui::text_width(&msg, 13.0 * s);
             g.ui.rect(w * 0.5 - tw * 0.5 - 16.0 * s, h - 60.0 * s, tw + 32.0 * s, 34.0 * s, [0.5, 0.1, 0.08, 0.9]);
@@ -380,7 +391,7 @@ impl Menu {
 
 /// Mod folders under `mods/`.
 pub fn mod_folders() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir("mods") else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(crate::shared::paths::data_dir("mods")) else { return Vec::new() };
     let mut v: Vec<String> = entries.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
     v.sort();
     v
@@ -395,7 +406,7 @@ pub fn mod_maps(mods: &str) -> Vec<String> {
     };
     let mut maps = Vec::new();
     for f in folders {
-        if let Ok(entries) = std::fs::read_dir(format!("mods/{f}/maps")) {
+        if let Ok(entries) = std::fs::read_dir(std::path::Path::new(&crate::shared::paths::data_dir("mods")).join(&f).join("maps")) {
             for e in entries.filter_map(|e| e.ok()) {
                 let p = e.path();
                 if p.extension().is_some_and(|x| x == "map") {

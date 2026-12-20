@@ -7,6 +7,7 @@ pub mod demo;
 pub mod map;
 pub mod movement;
 pub mod official;
+pub mod paths;
 pub mod player;
 pub mod projectile;
 pub mod protocol;

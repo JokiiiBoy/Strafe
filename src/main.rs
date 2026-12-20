@@ -1,5 +1,9 @@
 //! STRAFE: a fast multiplayer FPS with Source-style movement.
 
+// On Windows the game is a window app (no console popping up behind it);
+// `windows_console` gives the server and tools a console when they need one.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod client;
 mod server;
 mod shared;
@@ -231,8 +235,45 @@ fn run_tool(argv: &[String]) -> anyhow::Result<bool> {
     }
 }
 
+/// Windows: print to the console we were started from (cmd, PowerShell), and
+/// open a console window for the dedicated or master server when started from
+/// Explorer or a shortcut, so the admin console works. Returns whether
+/// output reaches a terminal or file.
+#[cfg(windows)]
+fn windows_console(argv: &[String]) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+    use windows_sys::Win32::System::Console::{AllocConsole, AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE};
+    let needs_console = argv.iter().any(|a| matches!(a.as_str(), "--server" | "--master" | "master" | "keygen" | "sign-server" | "-h" | "--help"));
+    // SAFETY: plain Win32 calls; the handle is only inspected.
+    unsafe {
+        // Output already goes somewhere (a pipe, a file, a service log): keep it.
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !out.is_null() && out != -1isize as _ && GetFileType(out) != FILE_TYPE_UNKNOWN {
+            return true;
+        }
+        AttachConsole(ATTACH_PARENT_PROCESS) != 0 || (needs_console && AllocConsole() != 0)
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    let has_console = windows_console(&argv);
+    let result = run(argv);
+    // A window app has nowhere to print errors (no GPU driver, port in use...),
+    // so show them in a message box.
+    #[cfg(windows)]
+    if let (Err(e), false) = (&result, has_console) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (text, title) = (wide(&format!("{e:#}")), wide("STRAFE"));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+    result
+}
+
+fn run(argv: Vec<String>) -> anyhow::Result<()> {
     if run_tool(&argv)? {
         return Ok(());
     }

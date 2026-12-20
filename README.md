@@ -6,7 +6,29 @@ Built on [Rust-Engine](https://github.com/JokiiiBoy/Rust-Engine), the open-sourc
 
 ![A railgun shot across the arena toward the rune tower](docs/retro.png)
 
-## Quick start (Linux)
+## Download and install
+
+Grab the latest build from the **Releases** page:
+
+| | Installer | Portable |
+|---|---|---|
+| **Windows 10/11** (64-bit) | `strafe-VERSION-windows-x64-setup.exe`: installs for your user (no admin needed), adds Start menu entries for the game and a dedicated server, and an uninstaller | `strafe-VERSION-windows-x64.zip`: unzip anywhere, run `strafe.exe` |
+| **Linux** (x86_64, glibc 2.30+) | `strafe-VERSION-linux-x86_64-setup.sh`: run `sh strafe-*-setup.sh`. Installs to `~/.local/share/strafe` with an app-menu entry and a `strafe` command; uninstall with `~/.local/share/strafe/uninstall.sh` | `strafe-VERSION-linux-x86_64.tar.gz`: unpack anywhere, run `./strafe` |
+
+Windows may show a SmartScreen warning because the installer isn't code-signed: click *More info*, then *Run anyway*. On Linux the game needs ALSA for sound (`libasound2`, already on nearly every desktop) and a Vulkan or OpenGL driver.
+
+Settings live in `~/.config/strafe/` on Linux and `%APPDATA%\strafe\` on Windows.
+
+### Building the downloads
+
+```bash
+./packaging/build-linux.sh      # dist/*-linux-x86_64-setup.sh and .tar.gz (builds in a Debian 11 container via docker; --native to skip it)
+./packaging/build-windows.sh    # dist/*-windows-x64-setup.exe and .zip (cross-compiles with cargo-xwin; needs wine for the installer)
+```
+
+Pushing a tag like `v0.2.0` builds both on GitHub Actions and publishes them as a release (`.github/workflows/release.yml`).
+
+## Quick start (from source, Linux)
 
 ```bash
 # one-time: system packages (Debian/Ubuntu names)
@@ -22,7 +44,7 @@ The game opens to the **main menu**:
 
 - **Host game**: pick a mode, a map (or all maps in rotation), number of bots and skill, a server name and an optional password. Friends on your network see it in their server browser. Others join with your IP.
 - **Find servers**: lists internet servers from the master server, servers on your LAN and servers you've joined before, with ping. **Official servers** show a gold `[OFFICIAL]` badge and come first; modded servers are tagged `[MODS]`. Or type an address under *Direct connect*.
-- **Settings**: name, sensitivity (CS scale), FOV, volume, music volume, screen shake, pixel size. Saved to `~/.config/strafe/settings.cfg`.
+- **Settings**: name, sensitivity (CS scale), FOV, volume, music volume, screen shake, pixel size. Saved to `~/.config/strafe/settings.cfg` (Windows: `%APPDATA%\strafe\settings.cfg`).
 
 ![Main menu](docs/menu.png) ![Server browser](docs/browser.png)
 

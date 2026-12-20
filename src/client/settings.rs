@@ -34,7 +34,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            name: std::env::var("USER").unwrap_or_else(|_| "player".into()).chars().take(16).collect(),
+            name: crate::shared::paths::user_name().unwrap_or_else(|| "player".into()).chars().take(16).collect(),
             sensitivity: 2.0,
             fov: 74.0,
             volume: 0.7,
@@ -63,10 +63,7 @@ impl Settings {
     }
 
     fn path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("strafe").join("settings.cfg"))
+        Some(crate::shared::paths::config_dir()?.join("settings.cfg"))
     }
 
     pub fn load() -> Self {

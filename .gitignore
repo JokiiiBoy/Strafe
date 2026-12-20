@@ -5,3 +5,4 @@ bans.txt
 anticheat.log
 *.key
 *.cert
+/dist

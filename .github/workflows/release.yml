@@ -1,0 +1,85 @@
+# Builds the Windows and Linux downloads. Push a tag like v0.2.0 to publish
+# them as a GitHub release; "Run workflow" on the Actions tab builds them
+# without releasing (download them from the run's artifacts).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (Debian 11 container, glibc 2.31)
+        run: ./packaging/build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*-linux-x86_64-setup.sh
+            dist/*-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build strafe.exe
+        run: cargo build --release --locked
+      - name: Stage files
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/common.sh
+          STAGE="$DIST/stage-windows"
+          mkdir -p "$STAGE/deploy"
+          stage_common "$STAGE"
+          cp target/release/strafe.exe "$STAGE/"
+          sed 's/$/\r/' LICENSE > "$STAGE/LICENSE.txt"
+          sed 's/$/\r/' deploy/server.cfg > "$STAGE/deploy/server.cfg"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $name = "strafe-$env:VERSION-windows-x64"
+          Copy-Item -Recurse dist/stage-windows "dist/$name"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - name: Installer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $default = "${env:ProgramFiles(x86)}\Inno Setup 6"
+            if (-not (Test-Path "$default\ISCC.exe")) { choco install innosetup -y --no-progress }
+            $env:PATH += ";$default"
+          }
+          $stage = (Resolve-Path dist/stage-windows).Path
+          $out = (Resolve-Path dist).Path
+          iscc /Q "/DVersion=$env:VERSION" "/DStage=$stage" "/DOutDir=$out" packaging/windows/strafe.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*-windows-x64-setup.exe
+            dist/*-windows-x64.zip
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "STRAFE ${GITHUB_REF_NAME#v}" --notes "Downloads:
+          - **Windows**: \`strafe-*-windows-x64-setup.exe\` (installer) or the \`.zip\` (portable)
+          - **Linux**: \`strafe-*-linux-x86_64-setup.sh\` (installer: \`sh strafe-*-setup.sh\`) or the \`.tar.gz\` (portable)"

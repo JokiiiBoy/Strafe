@@ -61,10 +61,7 @@ pub struct HudMods {
 }
 
 pub fn hud_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("strafe").join("hud"))
+    Some(crate::shared::paths::config_dir()?.join("hud"))
 }
 
 impl HudMods {

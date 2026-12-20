@@ -20,10 +20,7 @@ pub fn content_hash(data: &[u8]) -> u64 {
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("strafe").join("content"))
+    Some(crate::shared::paths::cache_dir()?.join("content"))
 }
 
 fn cache_path(info: &ContentInfo) -> Option<PathBuf> {
