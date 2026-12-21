@@ -43,7 +43,8 @@ SERVER OPTIONS (--host / --server):
     --mode MODE         ffa | tdm | rounds (default ffa)
     --bots N            number of bots (default 5 when hosting, 0 dedicated)
     --bot-skill F       0.0 - 1.0 (default 0.4)
-    --map NAME|FILE     built-in map (arena, foundry) or a .map file
+    --map NAME|FILE     built-in map (arena, foundry, skyway, rampage,
+                        overdrive) or a .map file
     --maps LIST         map rotation, e.g. arena,foundry
     --mods LIST         mods to run from mods/ (comma-separated, or all)
     --airaccel F        air acceleration (default 100; CS:GO is 12)

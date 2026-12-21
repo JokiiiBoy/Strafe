@@ -584,7 +584,7 @@ impl Visuals {
         }
         // Teleporters: a shimmering field filling the trigger box.
         let field = Material::color(0.55, 0.35, 1.0).unlit();
-        for (k, t) in map.teleports.iter().enumerate() {
+        for (k, t) in map.teleports.iter().enumerate().filter(|(_, t)| !t.hidden) {
             let center = (t.min + t.max) * 0.5;
             let size = (t.max - t.min).max(Vec3::splat(0.05));
             for j in 0..2 {

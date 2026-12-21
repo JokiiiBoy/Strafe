@@ -21,7 +21,7 @@
 //! fog r g b density
 //! jumppad x0 y0 z0  x1 y1 z1  vx vy vz   # launch players touching the box with this velocity
 //! killz y                             # falling below this height kills (default: 25 m under the map)
-//! teleport x0 y0 z0  x1 y1 z1  x y z yaw   # touching the box sends you to x y z facing yaw
+//! teleport x0 y0 z0  x1 y1 z1  x y z yaw [hidden]  # touching the box sends you to x y z facing yaw (hidden: no visible field)
 //! item  kind x y z                    # pickup: shotgun flak rocket grenade shock lightning rail mg health mega armor heavyarmor
 //! ```
 
@@ -160,6 +160,8 @@ pub struct Teleporter {
     pub max: Vec3,
     pub dest: Vec3,
     pub yaw: f32,
+    /// No shimmering field: an invisible trigger (e.g. catching falls under a lane).
+    pub hidden: bool,
 }
 
 pub const DEFAULT_MAP: &str = include_str!("../../maps/arena.map");
@@ -170,6 +172,7 @@ pub const BUILTIN_MAPS: &[(&str, &str)] = &[
     ("foundry", include_str!("../../maps/foundry.map")),
     ("skyway", include_str!("../../maps/skyway.map")),
     ("rampage", include_str!("../../maps/rampage.map")),
+    ("overdrive", include_str!("../../maps/overdrive.map")),
 ];
 
 /// Map source for a built-in map name (`arena`, `foundry`, `default`) or a file path.
@@ -331,7 +334,7 @@ impl Map {
                 "teleport" => {
                     let v = nums(10)?;
                     let (a, b) = corners(&v[..6]);
-                    map.teleports.push(Teleporter { min: a.min(b), max: a.max(b), dest: Vec3::new(v[6], v[7], v[8]), yaw: v[9].to_radians() });
+                    map.teleports.push(Teleporter { min: a.min(b), max: a.max(b), dest: Vec3::new(v[6], v[7], v[8]), yaw: v[9].to_radians(), hidden: rest.get(10) == Some(&"hidden") });
                 }
                 "lava" => {
                     let (a, b) = corners(&nums(6)?);
@@ -414,5 +417,29 @@ mod tests {
             assert!(map.items.iter().any(|it| it.kind == ItemKind::Weapon(w)), "{name}: no {w:?} pickup");
         }
         }
+    }
+
+    #[test]
+    fn overdrive_surf_and_bhop_lanes_work() {
+        let map = Map::parse(&map_source("overdrive").unwrap()).unwrap();
+        // Surf ridges: steeper than walkable (ground needs normal.y >= 0.7), so you slide.
+        for x in [208.0, 146.0, 84.0, 22.0] {
+            let t = map.world.trace_ray(Vec3::new(x, 40.0, -50.0), Vec3::new(x, 0.0, -78.0));
+            assert!(t.hit() && t.normal.y > 0.3 && t.normal.y < 0.7, "ridge at x={x}: {t:?}");
+        }
+        // Bhop lane: no gap along it is wider than 8 m, and it reaches the far end.
+        let mut last = None;
+        let mut x = 0.0f32;
+        while x < 262.0 {
+            let floor = map.world.trace_ray(Vec3::new(x, 1.0, 70.0), Vec3::new(x, -3.0, 70.0)).hit();
+            if floor {
+                if let Some(l) = last {
+                    assert!(x - l < 8.2, "gap of {} m at x={x}", x - l);
+                }
+                last = Some(x);
+            }
+            x += 0.1;
+        }
+        assert!(last.unwrap() > 255.0);
     }
 }

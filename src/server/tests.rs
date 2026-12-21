@@ -965,7 +965,7 @@ fn hurt_bots_go_for_health_and_turn_on_attackers() {
 #[test]
 #[ignore = "benchmark: cargo test --release bot_match_stats -- --ignored --nocapture"]
 fn bot_match_stats() {
-    for map in ["arena", "foundry", "skyway", "rampage"] {
+    for map in ["arena", "foundry", "skyway", "rampage", "overdrive"] {
         let mut server = quiet_server(ServerConfig { map_source: crate::shared::map::map_source(map).unwrap(), bots: 8, bot_skill: 0.5, ..Default::default() });
         server.set_bot_count(8);
         let (mut fast, mut alive) = (0u64, 0u64);
@@ -1011,6 +1011,10 @@ fn every_jump_pad_lands_somewhere_safe() {
             assert!(p.distance(start) > 3.0, "{name}: pad at {start} goes nowhere");
             if *name == "rampage" {
                 assert!(p.y > 4.5, "rampage: deck pad at {start} lands at {p}, not on the deck");
+            }
+            if *name == "overdrive" {
+                // Every Overdrive pad aims at a platform top: never at the void catchers below.
+                assert!(p.y > -0.5, "overdrive: pad at {start} misses its platform and falls to {p}");
             }
         }
     }
