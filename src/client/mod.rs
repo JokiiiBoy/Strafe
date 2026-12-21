@@ -12,7 +12,7 @@ mod palette;
 mod sounds;
 mod textures;
 mod visuals;
-mod widgets;
+pub(crate) mod widgets;
 
 use crate::server::{Server, ServerConfig};
 use crate::shared::ballistics::trace_bullet;

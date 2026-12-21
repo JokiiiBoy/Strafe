@@ -15,10 +15,10 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build (Debian 11 container, glibc 2.31)
         run: ./packaging/build-linux.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: linux
           path: |
@@ -28,7 +28,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build strafe.exe
         run: cargo build --release --locked
       - name: Stage files
@@ -60,7 +60,7 @@ jobs:
           $stage = (Resolve-Path dist/stage-windows).Path
           $out = (Resolve-Path dist).Path
           iscc /Q "/DVersion=$env:VERSION" "/DStage=$stage" "/DOutDir=$out" packaging/windows/strafe.iss
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: windows
           path: |
@@ -72,14 +72,38 @@ jobs:
     needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/checkout@v5
+        with:
+          path: src
+          fetch-depth: 0
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "STRAFE ${GITHUB_REF_NAME#v}" --notes "Downloads:
-          - **Windows**: \`strafe-*-windows-x64-setup.exe\` (installer) or the \`.zip\` (portable)
-          - **Linux**: \`strafe-*-linux-x86_64-setup.sh\` (installer: \`sh strafe-*-setup.sh\`) or the \`.tar.gz\` (portable)"
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' src/Cargo.toml | head -1)"
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $VERSION" >&2
+            exit 1
+          fi
+          # What's new: commit titles since the previous release. The
+          # launcher shows these to players before they hit Play.
+          PREV="$(git -C src describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+          RANGE="$GITHUB_REF_NAME"
+          if [ -n "$PREV" ]; then RANGE="$PREV..$GITHUB_REF_NAME"; fi
+          {
+            echo "## What's new"
+            git -C src log --no-merges --format='- %s' "$RANGE" | grep -v '^- packaging:' | head -40 || true
+            echo
+            echo "## Downloads"
+            echo '- **Windows**: `strafe-*-windows-x64-setup.exe` (installer) or the `.zip` (portable)'
+            echo '- **Linux**: `strafe-*-linux-x86_64-setup.sh` (installer: `sh strafe-*-setup.sh`) or the `.tar.gz` (portable)'
+            echo
+            echo "Already installed? Start STRAFE from its shortcut: the launcher updates it for you."
+          } > notes.md
+          cat notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "STRAFE $VERSION" --notes-file notes.md

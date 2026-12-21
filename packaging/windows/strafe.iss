@@ -55,16 +55,20 @@ Source: "{#Stage}\maps\*"; DestDir: "{app}\maps"; Flags: ignoreversion recursesu
 Source: "{#Stage}\hud-examples\*"; DestDir: "{app}\hud-examples"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{group}\STRAFE"; Filename: "{app}\strafe.exe"; WorkingDir: "{app}"
+; The launcher installs updates from GitHub, then starts the game.
+Name: "{group}\STRAFE"; Filename: "{app}\strafe.exe"; Parameters: "--launcher"; WorkingDir: "{app}"
 Name: "{group}\STRAFE Dedicated Server"; Filename: "{app}\strafe.exe"; Parameters: "--server --config ""{app}\deploy\server.cfg"""; WorkingDir: "{app}"
 Name: "{group}\Uninstall STRAFE"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\STRAFE"; Filename: "{app}\strafe.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\STRAFE"; Filename: "{app}\strafe.exe"; Parameters: "--launcher"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\strafe.exe"; Description: "{cm:LaunchProgram,STRAFE}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\strafe.exe"; Parameters: "--launcher"; Description: "{cm:LaunchProgram,STRAFE}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; Files the game creates next to itself.
 Type: files; Name: "{app}\bans.txt"
 Type: files; Name: "{app}\anticheat.log"
 Type: filesandordirs; Name: "{app}\demos"
+; Left behind by the launcher's updates.
+Type: files; Name: "{app}\strafe.exe.old"
+Type: filesandordirs; Name: "{app}\.update"

@@ -5,6 +5,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod client;
+mod launcher;
 mod server;
 mod shared;
 
@@ -26,6 +27,7 @@ USAGE:
     strafe --connect HOST[:PORT]          join a server (skips the menu)
     strafe --server [OPTIONS]             run a dedicated server (no window)
     strafe --showcase                     model viewer: characters and animations
+    strafe --launcher                     update to the newest release, then play
     strafe --demo FILE                    watch a recorded demo (servers record with `demos`)
 
 OFFICIAL SERVERS (see OFFICIAL.md):
@@ -275,6 +277,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run(argv: Vec<String>) -> anyhow::Result<()> {
+    if argv.iter().any(|a| a == "--launcher") {
+        return launcher::run(&argv);
+    }
     if run_tool(&argv)? {
         return Ok(());
     }

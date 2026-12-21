@@ -19,6 +19,12 @@ Windows may show a SmartScreen warning because the installer isn't code-signed: 
 
 Settings live in `~/.config/strafe/` on Linux and `%APPDATA%\strafe\` on Windows.
 
+### Updates (the launcher)
+
+The STRAFE shortcut (Start menu, desktop, app menu) opens the **launcher** (`strafe --launcher`). It checks this repo's GitHub releases, downloads a newer version if there is one, checks it against GitHub's SHA-256 checksum, installs it in place and restarts. Then hit **Play**. Your edits in `deploy/`, `plugins/` and `mods/` are kept, and so are your settings. Without internet the launcher just lets you play. The portable downloads update the same way: run `strafe --launcher` from the unpacked folder. Builds run from a source checkout (`cargo run`) never update themselves.
+
+Releases are made by pushing a version tag (`vX.Y.Z`, matching `Cargo.toml`). The release notes list the commit titles since the previous tag, and the launcher shows them under *What's new*.
+
 ### Building the downloads
 
 ```bash
