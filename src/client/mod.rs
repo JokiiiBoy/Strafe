@@ -155,6 +155,8 @@ pub struct ClientGame {
     respawn_in: f32,
     jump_speed: f32,
     speed_eggs: eastereggs::SpeedEggs,
+    air_eggs: eastereggs::AirEggs,
+    death_eggs: eastereggs::DeathEggs,
 
     // server state
     server_time: f64,
@@ -262,6 +264,8 @@ impl ClientGame {
             respawn_in: 0.0,
             jump_speed: 0.0,
             speed_eggs: Default::default(),
+            air_eggs: Default::default(),
+            death_eggs: Default::default(),
             server_time: 0.0,
             latest_tick: 0,
             snapshots: VecDeque::new(),
@@ -658,9 +662,19 @@ impl ClientGame {
                     let names = tricks::names(flags);
                     let title = if names.is_empty() { "ELIMINATED".to_string() } else { format!("{}!", names.join(" + ")) };
                     self.hud.popup = Some((title, format!("{vn}   +{score}"), 2.5));
+                    if victim != self.my_id {
+                        self.death_eggs.killed();
+                        let dist = self.remote(victim).map_or(0.0, |r| r.pos.distance(self.pred.mv.pos));
+                        if let Some(line) = eastereggs::kill_reply(weapon, dist) {
+                            self.push_info(line.to_string(), [1.0; 3]);
+                        }
+                    }
                 }
                 if victim == self.my_id {
                     self.hud.killed_by = Some(format!("Killed by {kn} ({})", weapon.def().name));
+                    if let Some(line) = self.death_eggs.died(None) {
+                        self.push_info(line.to_string(), [1.0; 3]);
+                    }
                 }
                 let killer_pos = if killer == self.my_id { Some(self.pred.mv.pos) } else { self.remote(killer).map(|r| r.pos) };
                 if let (Some(from), Some(v), Some(vis)) = (killer_pos, self.remote(victim), self.visuals.as_mut()) {
@@ -829,6 +843,9 @@ impl ClientGame {
                 let phrase = death_phrase(&cause);
                 if victim == self.my_id {
                     self.hud.killed_by = Some(format!("You {phrase}"));
+                    if let Some(line) = self.death_eggs.died(Some(&cause)) {
+                        self.push_info(line.to_string(), [1.0; 3]);
+                    }
                 }
                 let color = self.color_of(victim);
                 self.hud.feed.push(KillFeedEntry {
@@ -1305,6 +1322,7 @@ impl ClientGame {
         if let Some((from, to, yaw)) = ev.teleported {
             // Face the exit and skip the interpolation smear.
             self.yaw = yaw;
+            self.air_eggs.snap(yaw);
             self.prev_pred.mv.pos = to;
             ctx.audio.play(&self.sounds.teleport, 0.7);
             if let Some(v) = self.visuals.as_mut() {
@@ -1337,6 +1355,9 @@ impl ClientGame {
                 self.shake = (self.shake + (v - 7.0) / 12.0).min(0.6);
             }
             ctx.audio.play(&self.sounds.land, (v / 12.0).clamp(0.1, 0.8));
+        }
+        if let Some(shout) = self.air_eggs.tick(self.yaw, self.pred.mv.on_ground, self.pred.alive, TICK_DT) {
+            self.hud.banner = Some((shout.to_string(), 2.0));
         }
         if self.pred.mv.on_ground && !ev.mv.jumped {
             let speed = self.pred.mv.horizontal_speed();
@@ -2061,6 +2082,11 @@ impl Game for ClientGame {
                 self.update_menu_camera(ctx, dt);
                 self.menu.update(dt, &mut self.socket, &self.settings);
                 let input = ctx.input.clone();
+                if !self.menu.typing() {
+                    if let Some(w) = self.menu.eggs.words.feed(input.typed_text()) {
+                        self.menu.message = self.menu.eggs.word(w).map(str::to_string);
+                    }
+                }
                 if !self.menu.typing() && self.menu.eggs.konami.feed(&input) {
                     self.menu.eggs.crt = !self.menu.eggs.crt;
                     self.menu.message = Some(if self.menu.eggs.crt { "+30 LIVES. (just kidding. enjoy the CRT.)".into() } else { "CRT unplugged.".into() });
